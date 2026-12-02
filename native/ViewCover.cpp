@@ -1,6 +1,7 @@
 #include "ViewCover.h"
 #include <algorithm>
 #include <string>
+#include <utility>
 
 namespace cover {
 namespace {
@@ -50,23 +51,20 @@ bool ViewCover::Show(std::uint64_t tab,HWND frame,HWND view){
     const auto found=pictures_.find(tab);
     if(found==pictures_.end()||!ViewRect(frame,view,r)||found->second.size.cx!=r.right-r.left||
        found->second.size.cy!=r.bottom-r.top||found->second.dpi!=GetDpiForWindow(view))return false;
-    if(window_&&GetParent(window_)!=frame){DestroyWindow(window_);window_=nullptr;}
-    if(!window_){
-        const HINSTANCE instance=Module();
-        static const std::wstring name=L"Win10NativePatch.ViewCover.v1."+std::to_wstring(reinterpret_cast<ULONG_PTR>(instance));
-        WNDCLASSEXW wc{sizeof(wc)};
-        wc.lpfnWndProc=Proc;wc.hInstance=instance;wc.lpszClassName=name.c_str();
-        RegisterClassExW(&wc);
-        // A layered child is composed by DWM above its siblings, so Explorer's
-        // own repaints underneath cannot draw over it; it also fades cheaply.
-        constexpr DWORD style=WS_CHILD|WS_CLIPSIBLINGS;
-        window_=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE,name.c_str(),L"",style,
-                                0,0,0,0,frame,nullptr,instance,this);
-        layered_=window_!=nullptr;
-        if(!window_)window_=CreateWindowExW(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE,name.c_str(),L"",style,
-                                            0,0,0,0,frame,nullptr,instance,this);
-        if(!window_)return false;
-    }
+    const HINSTANCE instance=Module();
+    static const std::wstring name=L"Win10NativePatch.ViewCover.v1."+std::to_wstring(reinterpret_cast<ULONG_PTR>(instance));
+    WNDCLASSEXW wc{sizeof(wc)};
+    wc.lpfnWndProc=Proc;wc.hInstance=instance;wc.lpszClassName=name.c_str();
+    RegisterClassExW(&wc);
+    // A layered child is composed by DWM above its siblings, so Explorer's
+    // own repaints underneath cannot draw over it; it also fades cheaply.
+    constexpr DWORD style=WS_CHILD|WS_CLIPSIBLINGS;
+    window_=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE,name.c_str(),L"",style,
+                            0,0,0,0,frame,nullptr,instance,this);
+    layered_=window_!=nullptr;
+    if(!window_)window_=CreateWindowExW(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE,name.c_str(),L"",style,
+                                        0,0,0,0,frame,nullptr,instance,this);
+    if(!window_)return false;
     found->second.used=GetTickCount64();
     shownTab_=tab;
     if(layered_)SetLayeredWindowAttributes(window_,0,255,LWA_ALPHA);
@@ -89,8 +87,10 @@ void ViewCover::Step(){
     SetLayeredWindowAttributes(window_,0,static_cast<BYTE>(255*remaining*remaining),LWA_ALPHA);
 }
 void ViewCover::Hide(){
-    if(window_){KillTimer(window_,FadeTimer);KillTimer(window_,SafetyTimer);ShowWindow(window_,SW_HIDE);}
+    // Destroyed, not hidden: no layered child stays on the frame between
+    // switches, so resizing and moving the window carry nothing extra.
     shownTab_=0;fading_=false;
+    if(window_)DestroyWindow(std::exchange(window_,nullptr));
 }
 void ViewCover::Forget(std::uint64_t tab){
     if(tab==shownTab_)Hide();
@@ -101,7 +101,6 @@ void ViewCover::Forget(std::uint64_t tab){
 }
 void ViewCover::Clear(){
     Hide();
-    if(window_){DestroyWindow(window_);window_=nullptr;}
     for(auto& [tab,picture]:pictures_)DeleteObject(picture.bitmap);
     pictures_.clear();
 }

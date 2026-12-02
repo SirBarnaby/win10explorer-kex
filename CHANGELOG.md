@@ -7,6 +7,7 @@
 - A tab switches when you press it, not when you let go, as in web browsers.
 - Switching back to a tab shows its folder the instant you click: a picture of the view as you left it covers the window, then fades into the live view once Explorer has listed the folder. The picture never takes your clicks or keys; it goes as soon as you act.
 - Pointing at a tab lists its folder in the background, so the folder is often already in the file cache when you click.
+- Moving and resizing a folder window is smoother. Moving it no longer redoes the tab layout at every step, each resize step lays the tabs out once instead of twice, and the switch between title bar and row waits until you let go of the edge instead of reflowing the Ribbon during the drag. The add-on's input and paint hooks now ignore the many messages they have no use for.
 
 **Fixed**
 

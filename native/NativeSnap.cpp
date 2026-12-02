@@ -221,8 +221,10 @@ void BeginResize(HWND window){
     struct Search{HWND source;Bounds target;Resize* candidate;bool found=false;}search{window,target,&candidate};
     EnumWindows([](HWND h,LPARAM value)->BOOL{
         auto& s=*reinterpret_cast<Search*>(value);Bounds b;
-        if(h==s.source||!isWindowArranged(h)||!Eligible(h)||!ReadBounds(h,b)||b.display!=s.target.display)return TRUE;
+        // Cheap geometry first; Eligible asks the window and can wait on it.
+        if(h==s.source||!isWindowArranged(h)||!ReadBounds(h,b)||b.display!=s.target.display)return TRUE;
         if(!snap::SharedSplit(s.target.frame,b.frame,b.work)&&!snap::SharedSplit(b.frame,s.target.frame,b.work))return TRUE;
+        if(!Eligible(h))return TRUE;
         if(!CaptureTarget(h,s.candidate->partner))return TRUE;
         s.candidate->partnerBefore=b.frame;s.found=true;return FALSE;
     },reinterpret_cast<LPARAM>(&search));

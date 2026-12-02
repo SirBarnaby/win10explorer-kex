@@ -1191,6 +1191,9 @@ class Controller final : public IObjectWithSite, public IAccessible, public IDro
     // Each tab's last picture covers the view the instant the tab is chosen.
     cover::ViewCover cover_;
     bool activatedOnPress_ = false;
+    // Inside Windows' move/size loop every pass is transient; the settled
+    // pass runs once when the loop ends.
+    bool sizing_ = false, inPosChange_ = false;
     ComPtr<ViewEvents> viewEvents_;
     struct Pending
     {
@@ -2196,6 +2199,20 @@ void Controller::WarmHovered(header::TargetId target)
     if(tab.position>=tab.history.size()||(tab.warmed&&now-tab.warmed<30000))return;
     tab.warmed=now;
     Warm(tab.history[tab.position].folder);
+}
+// The only messages HookedInput acts on. Every other message on Explorer's
+// thread (paint, timers, pointer moves during a drag) leaves the hook at once.
+bool HookedMessage(UINT message)
+{
+    switch(message)
+    {
+    case WM_KEYDOWN: case WM_SYSKEYDOWN: case WM_XBUTTONDOWN: case WM_XBUTTONUP:
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_LBUTTONDBLCLK:
+    case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+        return true;
+    default:
+        return false;
+    }
 }
 bool IsModifier(UINT key)
 {
@@ -3238,7 +3255,18 @@ LRESULT CALLBACK Controller::FrameProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_
         self->Synchronize();
         handled = true;
     }
-    else if(m==header::ChangedMessage()) {self->Layout();handled=true;}
+    else if(m==header::ChangedMessage()) {
+        // Mid-drag, each size step lays out (transiently) already; a settled
+        // pass here would switch caption/row and reflow the Ribbon per step.
+        if(!self->sizing_)self->Layout();
+        handled=true;
+    }
+    else if(m==WM_ENTERSIZEMOVE||m==WM_EXITSIZEMOVE) {
+        result=DefSubclassProc(h,m,w,l);
+        self->sizing_=m==WM_ENTERSIZEMOVE;
+        if(!self->sizing_){header::Invalidate(h);self->Layout();}
+        handled=true;
+    }
     else if (m == IconMessage)
     {
         if(static_cast<ULONGLONG>(l)==self->metadataCookie_)self->AcceptMetadata(static_cast<ULONGLONG>(w));
@@ -3281,14 +3309,27 @@ LRESULT CALLBACK Controller::FrameProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_
     }
     if (!handled)
     {
-        if (m == WM_SIZE || m == WM_WINDOWPOSCHANGED || m == WM_DPICHANGED)
+        const UINT moved=m==WM_WINDOWPOSCHANGED?reinterpret_cast<const WINDOWPOS*>(l)->flags:0;
+        if (m == WM_WINDOWPOSCHANGED && (moved & SWP_NOSIZE) && !(moved & (SWP_FRAMECHANGED | SWP_SHOWWINDOW)))
+        {
+            // A plain move: the strip is a child and moves with the frame, and
+            // the native caption geometry is window relative. Nothing to redo.
+            result = DefSubclassProc(h, m, w, l);
+            handled = true;
+        }
+        else if (m == WM_SIZE || m == WM_WINDOWPOSCHANGED || m == WM_DPICHANGED)
         {
             if(m!=WM_WINDOWPOSCHANGED)self->lockedWidth_=0;
             // A picture of the old size would sit wrongly over the new layout.
-            if(m!=WM_WINDOWPOSCHANGED||!(reinterpret_cast<const WINDOWPOS*>(l)->flags&SWP_NOSIZE))self->cover_.Hide();
+            self->cover_.Hide();
             header::Invalidate(h);
+            // WM_SIZE arrives inside WM_WINDOWPOSCHANGED's default handling;
+            // one layout after it covers both.
+            const bool nested=m==WM_SIZE&&self->inPosChange_;
+            const bool outer=m==WM_WINDOWPOSCHANGED&&!std::exchange(self->inPosChange_,true);
             result = DefSubclassProc(h, m, w, l);
-            self->Layout(true);
+            if(outer)self->inPosChange_=false;
+            if(!nested)self->Layout(true);
             handled = true;
         }
         else if (m == WM_THEMECHANGED || m == WM_SETTINGCHANGE || m == WM_SYSCOLORCHANGE || m == WM_DWMCOLORIZATIONCOLORCHANGED)
@@ -3479,7 +3520,7 @@ bool Controller::HookedInput(const MSG &message)
 }
 LRESULT CALLBACK Controller::KeyProc(int code, WPARAM remove, LPARAM data)
 {
-    if (code >= 0 && remove == PM_REMOVE)
+    if (code >= 0 && remove == PM_REMOVE && HookedMessage(reinterpret_cast<const MSG *>(data)->message))
     {
         auto *message = reinterpret_cast<MSG *>(data);
         HWND frame = GetAncestor(message->hwnd, GA_ROOT);

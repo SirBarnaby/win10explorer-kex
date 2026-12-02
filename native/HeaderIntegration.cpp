@@ -106,6 +106,9 @@ bool FrameMetrics(HWND frame,NativeGeometry& native) {
     return native.dpi!=0;
 }
 HPAINTBUFFER WINAPI ObserveBegin(HDC dc,const RECT* rect,BP_BUFFERFORMAT format,BP_PAINTPARAMS* parameters,HDC* drawing) {
+    // Most buffered paints in Explorer run on threads with no tabbed frame
+    // (desktop, taskbar, dialogs); they skip the window lookup entirely.
+    if(frames.empty())return originalBegin(dc,rect,format,parameters,drawing);
     const auto caller=reinterpret_cast<const BYTE*>(_ReturnAddress());
     HWND actual=WindowFromDC(dc);
     if(!actual)for(const auto& paint:paints)if(paint.second.drawing==dc){
@@ -135,7 +138,7 @@ HPAINTBUFFER WINAPI ObserveBegin(HDC dc,const RECT* rect,BP_BUFFERFORMAT format,
     return result;
 }
 HRESULT WINAPI ObserveEnd(HPAINTBUFFER paint,BOOL update) {
-    paints.erase(paint);
+    if(!paints.empty())paints.erase(paint);
     return originalEnd(paint,update);
 }
 bool Exchange(PVOID replacement,PVOID expected) {
