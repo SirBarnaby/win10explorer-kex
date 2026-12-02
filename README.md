@@ -103,12 +103,14 @@ The recording uses Ctrl+Alt+Win+Arrow, the shortcut the swipes are bound to.
 
 | Three-finger swipe | Result |
 |---|---|
-| Left / Right | Snap to that half of the screen |
+| Left / Right | Snap to that side of the screen |
 | Up / Down on a snapped window | Top or bottom corner of that side |
 | Up again at a top corner | Maximize; Down returns to the corner |
-| Up / Down on a floating window | Nothing changes |
+| Up on a floating window | Maximize; Down puts it back where it was |
+| Down on a floating window | Nothing changes |
 
 - Swipes never minimize or centre a window.
+- A snap fills the space the other snapped windows leave. Snap a window left, drag its right edge, and the next window snapped right or into a right corner takes exactly the rest of the screen.
 - Drag Windows' divider between two snapped windows and later snaps on that display reuse the split.
 - It needs a Precision Touchpad. Without one, **Optional keyboard shortcuts** in Options makes Ctrl+Alt+Win+Arrow do the same; Win+Arrow keeps its Windows behaviour.
 - **Restore previous gestures** in Options puts back the three-finger gestures you had before.

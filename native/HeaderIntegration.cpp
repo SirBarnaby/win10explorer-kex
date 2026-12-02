@@ -21,6 +21,7 @@ struct Context {
     RECT nativeBorder{};
     NativeGeometry native;
     int row{},appliedRow{-1};
+    int decidedWidth{-1};UINT decidedDpi{}; // Client width/DPI of the last settled mode choice.
     bool measured{},queued{},dirty{true},mutating{},captionLeased{},captionLost{},detaching{};
     DWORD originalCaptionBit{};
     std::uint64_t revision{1};
@@ -311,7 +312,7 @@ bool IsCurrent(HWND frame,const Allocation& allocation) {
     return now.windowSize.cx==previous.windowSize.cx&&now.windowSize.cy==previous.windowSize.cy&&
         now.clientOffset.x==previous.clientOffset.x&&now.clientOffset.y==previous.clientOffset.y&&now.dpi==allocation.dpi;
 }
-bool Allocate(HWND frame,HWND surface,int minimumWidth,Allocation& allocation,bool transient) {
+bool Allocate(HWND frame,HWND surface,int minimumWidth,Allocation& allocation,bool transient,int holdWidth) {
     allocation={};
     auto found=frames.find(frame);
     if(found==frames.end()||!surface||!IsWindow(surface)||GetParent(surface)!=frame||
@@ -330,11 +331,19 @@ bool Allocate(HWND frame,HWND surface,int minimumWidth,Allocation& allocation,bo
     CaptionOwned(frame,found->second);
     RECT buttons{},slot{},client{};
     if(!GetClientRect(frame,&client))return false;
-    bool caption=themeReady&&!found->second.captionLost&&!found->second.dirty&&
-        SUCCEEDED(DwmGetWindowAttribute(frame,DWMWA_CAPTION_BUTTON_BOUNDS,&buttons,sizeof(buttons)))&&
-        CaptionBounds(found->second.native,buttons,minimumWidth,slot);
     const UINT dpi=GetDpiForWindow(frame);
     if(!dpi)return false;
+    const bool captionKnown=themeReady&&!found->second.captionLost&&!found->second.dirty&&
+        SUCCEEDED(DwmGetWindowAttribute(frame,DWMWA_CAPTION_BUTTON_BOUNDS,&buttons,sizeof(buttons)));
+    bool caption=captionKnown&&CaptionBounds(found->second.native,buttons,minimumWidth,slot);
+    // Width-keyed mode: at an unchanged width only the ribbon's own caption
+    // contents changed, so the settled mode stays (see Allocate's contract).
+    int needed=minimumWidth;bool held=false;
+    if(!transient&&found->second.decidedWidth==client.right-client.left&&found->second.decidedDpi==dpi){
+        if(found->second.row!=0)caption=false;
+        else if(!caption&&found->second.captionLeased&&captionKnown&&holdWidth>0&&holdWidth<minimumWidth&&
+                CaptionBounds(found->second.native,buttons,holdWidth,slot)){caption=true;needed=holdWidth;held=true;}
+    }
     int height=buttons.bottom-buttons.top;
     if(height<MulDiv(16,static_cast<int>(dpi),96)||height>MulDiv(56,static_cast<int>(dpi),96))height=MulDiv(30,static_cast<int>(dpi),96);
     // Mode hysteresis. Inside a size/position change the ribbon lays out its
@@ -374,7 +383,7 @@ bool Allocate(HWND frame,HWND surface,int minimumWidth,Allocation& allocation,bo
     if(caption){
         if(!CaptionLease(frame,true))return false;
         found=frames.find(frame);if(found==frames.end()||found->second.owner!=owner)return false;
-        if(found->second.dirty||!CaptionBounds(found->second.native,buttons,minimumWidth,slot)){
+        if(found->second.dirty||!CaptionBounds(found->second.native,buttons,needed,slot)){
             if(!CaptionLease(frame,false)||!Reserve(frame,height))return false;
             caption=false;
         }
@@ -387,7 +396,11 @@ bool Allocate(HWND frame,HWND surface,int minimumWidth,Allocation& allocation,bo
         if(context.dirty)context.native.complete=false;
         FrameMetrics(frame,context.native);context.dirty=false;
     }
+    // Only a choice made with the caption measured settles the mode; a row
+    // taken while the caption was still unknown is retried on the next pass.
+    if(!transient&&(captionKnown||caption)){context.decidedWidth=client.right-client.left;context.decidedDpi=dpi;}
     allocation.region=caption?Region::Caption:Region::AllocatedRow;
+    allocation.held=caption&&held&&slot.right-slot.left<minimumWidth;
     allocation.bounds=slot;allocation.native=context.native;
     allocation.owner=context.owner;allocation.revision=context.revision;allocation.dpi=dpi;
     return slot.right>slot.left&&slot.bottom>slot.top;

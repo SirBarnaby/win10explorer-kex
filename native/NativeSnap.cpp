@@ -78,21 +78,6 @@ RECT Quarter(const RECT& w, bool right, bool bottom) {
     RECT r=Half(w,right);long middle=w.top+Height(w)/2;
     if(bottom)r.top=middle;else r.bottom=middle;return r;
 }
-void DetectTile(const RECT& frame,const RECT& work,int& side,int& row) {
-    side=0;row=0;
-    bool left=abs(frame.left-work.left)<=3&&frame.right>work.left&&frame.right<work.right-3;
-    bool right=abs(frame.right-work.right)<=3&&frame.left>work.left+3&&frame.left<work.right;
-    LONG middle=work.top+Height(work)/2;
-    if(left||right){
-        if(abs(frame.top-work.top)<=3&&abs(frame.bottom-work.bottom)<=3){side=left?-1:1;return;}
-        if(abs(frame.top-work.top)<=3&&abs(frame.bottom-middle)<=3){side=left?-1:1;row=-1;return;}
-        if(abs(frame.top-middle)<=3&&abs(frame.bottom-work.bottom)<=3){side=left?-1:1;row=1;return;}
-    }
-    for(int column:{-1,1}) {
-        if(Near(frame,Half(work,column>0))){side=column;return;}
-        for(int vertical:{-1,1})if(Near(frame,Quarter(work,column>0,vertical>0))){side=column;row=vertical;return;}
-    }
-}
 RECT Center(const RECT& work, SIZE size) {
     long width = std::clamp(size.cx, 1L, Width(work));
     long height = std::clamp(size.cy, 1L, Height(work));
@@ -269,6 +254,21 @@ void CALLBACK ResizeEvent(HWINEVENTHOOK,DWORD event,HWND h,LONG object,LONG chil
     if(event==EVENT_SYSTEM_MOVESIZESTART)BeginResize(h);
     else if(event==EVENT_SYSTEM_MOVESIZEEND)FinishResize(h);
 }
+// The snap grid as the other snapped windows on this display draw it now,
+// topmost first, so a tile fills the space beside a resized neighbour.
+snap::Grid LiveGrid(HWND moving,const Bounds& on){
+    struct Scan{HWND moving;const Bounds* on;snap::Grid grid;}scan{moving,&on,{}};
+    if(!isWindowArranged)return scan.grid;
+    EnumWindows([](HWND h,LPARAM value)->BOOL{
+        auto& s=*reinterpret_cast<Scan*>(value);BOOL cloaked{};Bounds b;
+        if(h==s.moving||!IsWindowVisible(h)||IsIconic(h)||IsZoomed(h)||!isWindowArranged(h)||
+           (SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof(cloaked)))&&cloaked)||
+           !ReadBounds(h,b)||b.display!=s.on->display||!EqualRect(&b.work,&s.on->work))return TRUE;
+        s.grid.Observe(b.frame,b.work);
+        return TRUE;
+    },reinterpret_cast<LPARAM>(&scan));
+    return scan.grid;
+}
 bool WaitState(HWND h, bool maximized) {
     ULONGLONG deadline=GetTickCount64()+500;
     do {
@@ -277,6 +277,11 @@ bool WaitState(HWND h, bool maximized) {
         if (!!IsZoomed(h)==maximized && (maximized || !isWindowArranged || !isWindowArranged(h))) return true;
         Sleep(10);
     } while (GetTickCount64()<deadline);
+    return false;
+}
+bool WaitRestored(HWND h) {
+    ULONGLONG deadline=GetTickCount64()+500;
+    do {Pump();if(!IsWindow(h))return false;if(!IsZoomed(h))return true;Sleep(10);} while(GetTickCount64()<deadline);
     return false;
 }
 bool Restore(HWND h) {
@@ -338,7 +343,7 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
     Bounds b;
     if (!ReadBounds(h,b)) return false;
     DWORD pid{}; GetWindowThreadProcessId(h,&pid);
-    int side{},row{};DetectTile(b.frame,b.work,side,row);
+    auto [side,row]=snap::Classify(b.frame,b.work);
     auto found=states.find(h);
     if (found!=states.end() && (found->second.pid!=pid || (!test&&found->second.marker!=target.marker) ||
         found->second.maximized!=!!IsZoomed(h) || !Near(found->second.last,b.frame))) {
@@ -346,13 +351,22 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
     }
     if (found!=states.end() && !side) {side=found->second.side;row=found->second.row;}
     bool vertical=action==Action::Up||action==Action::Down;
-    bool restoreCorner=found!=states.end()&&found->second.maximized&&IsZoomed(h)&&action==Action::Down;
+    bool restoreCorner=found!=states.end()&&found->second.maximized&&found->second.side&&IsZoomed(h)&&action==Action::Down;
     RECT beforeMaximize=restoreCorner?found->second.beforeMaximize:RECT{};
-    if (vertical&&IsZoomed(h)&&!restoreCorner) return true;
-    if (vertical && !side) return true;
+    if (vertical&&IsZoomed(h)&&!restoreCorner) {
+        if(action==Action::Up)return true;
+        // Down on a maximized window that no corner owns restores it, as
+        // Win+Down does: back to where it floated before.
+        if(!test&&!InputReady(target))return false;
+        states.erase(h);
+        if(!ShowWindowAsync(h,SW_RESTORE)||!WaitRestored(h)){lastError=L"The application did not accept restoring.";return false;}
+        return true;
+    }
+    // Up maximizes a window that is not snapped anywhere; Down leaves it be.
+    if (vertical && !side && action==Action::Down) return true;
     int targetSide=vertical?side:(action==Action::Left?-1:1);
     int targetRow=restoreCorner?-1:vertical?(action==Action::Up?-1:1):0;
-    bool maximize=action==Action::Up&&row<0&&!IsZoomed(h);
+    bool maximize=action==Action::Up&&(row<0||!side)&&!IsZoomed(h);
     if (maximize) {
         if(!test&&!InputReady(target))return false;
         beforeMaximize=b.frame;
@@ -364,7 +378,7 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
         if(!test&&!ReadBounds(h,b))return false;
         std::uint32_t share=test?snap::DefaultShare:splitPreferences.Load(snap::DisplayIdentity(b.display));
         RECT destination=restoreCorner?beforeMaximize:
-            snap::Tile(b.work,targetSide>0,targetRow,share);
+            snap::Tile(b.work,targetSide>0,targetRow,test?snap::Grid{}:LiveGrid(h,b),share);
         if (!MoveFrame(h,destination,b,!test)||(!test&&!isWindowArranged(h))) return false;
     }
     State& s=states[h];s.pid=pid;s.marker=target.marker;s.side=targetSide;s.row=targetRow;
@@ -535,8 +549,9 @@ int SelfTest(HINSTANCE instance, const std::wstring& path) {
         states.erase(h);Bounds floating;
         bool floatingOk=MoveFrame(h,before.frame,floating);states.erase(h);
         RECT first=floating.frame;
-        check("floating_up_leaves_window_unchanged",floatingOk&&Apply(h,Action::Up,true)&&!IsIconic(h)&&!IsZoomed(h)&&ReadBounds(h,after)&&Near(first,after.frame,0));
-        check("floating_repeated_up_leaves_window_unchanged",Apply(h,Action::Up,true)&&!IsIconic(h)&&!IsZoomed(h)&&ReadBounds(h,after)&&Near(first,after.frame,0));
+        check("floating_up_maximizes",floatingOk&&Apply(h,Action::Up,true)&&!IsIconic(h)&&IsZoomed(h));
+        check("floating_repeated_up_stays_maximized",Apply(h,Action::Up,true)&&!IsIconic(h)&&IsZoomed(h));
+        check("floating_maximized_down_restores_floating_frame",Apply(h,Action::Down,true)&&!IsIconic(h)&&!IsZoomed(h)&&ReadBounds(h,after)&&Near(first,after.frame,0));
         // Reset independently so a failed Up test cannot mask Down behavior.
         states.erase(h);floatingOk=MoveFrame(h,before.frame,floating);states.erase(h);first=floating.frame;
         check("floating_down_leaves_window_unchanged",floatingOk&&Apply(h,Action::Down,true)&&!IsIconic(h)&&!IsZoomed(h)&&ReadBounds(h,after)&&Near(first,after.frame,0));
@@ -545,7 +560,8 @@ int SelfTest(HINSTANCE instance, const std::wstring& path) {
         check("saved_corner_left_selects_left_half",Apply(h,Action::Up,true)&&Apply(h,Action::Left,true)&&ReadBounds(h,after)&&Near(after.frame,Half(after.work,false),2));
         // Invalidate saved tile state through an external move of this window.
         SetWindowPos(h,nullptr,before.work.left+60,before.work.top+70,700,480,SWP_NOACTIVATE|SWP_NOZORDER);Pump();ReadBounds(h,after);first=after.frame;
-        check("manual_move_invalidates_saved_side_for_up",Apply(h,Action::Up,true)&&!IsIconic(h)&&!IsZoomed(h)&&ReadBounds(h,after)&&Near(first,after.frame,0));
+        check("manual_move_invalidates_saved_side_for_up",Apply(h,Action::Up,true)&&!IsIconic(h)&&IsZoomed(h)&&
+            Apply(h,Action::Down,true)&&!IsZoomed(h)&&ReadBounds(h,after)&&Near(first,after.frame,0));
         check("manual_move_invalidates_saved_side_for_down",Apply(h,Action::Down,true)&&!IsIconic(h)&&!IsZoomed(h)&&ReadBounds(h,after)&&Near(first,after.frame,0));
         check("floating_right_selects_right_half",Apply(h,Action::Right,true)&&ReadBounds(h,after)&&Near(after.frame,Half(after.work,true),2));
         SetWindowLongPtr(h,GWLP_USERDATA,1);

@@ -1,5 +1,6 @@
 #include "SnapLayout.h"
 #include <algorithm>
+#include <cstdlib>
 #include <vector>
 
 namespace snap {
@@ -15,6 +16,38 @@ RECT Tile(const RECT& work,bool right,int row,std::uint32_t leftShare){
     if(right)result.left=boundary;else result.right=boundary;
     const LONG middle=static_cast<LONG>(work.top+(static_cast<std::int64_t>(work.bottom)-work.top)/2);
     if(row<0)result.bottom=middle;else if(row>0)result.top=middle;
+    return result;
+}
+Cell Classify(const RECT& frame,const RECT& work,int tolerance){
+    Cell cell;
+    if(frame.right<=frame.left||frame.bottom<=frame.top)return cell;
+    const bool atLeft=std::abs(frame.left-work.left)<=tolerance,atRight=std::abs(frame.right-work.right)<=tolerance;
+    if(atLeft&&!atRight&&frame.right>work.left+tolerance)cell.side=-1;
+    else if(atRight&&!atLeft&&frame.left<work.right-tolerance)cell.side=1;
+    else return cell;
+    const bool atTop=std::abs(frame.top-work.top)<=tolerance,atBottom=std::abs(frame.bottom-work.bottom)<=tolerance;
+    if(atTop&&atBottom)return cell;
+    if(atTop&&frame.bottom>work.top+tolerance)cell.row=-1;
+    else if(atBottom&&frame.top<work.bottom-tolerance)cell.row=1;
+    else cell.side=0; // Touches one side edge only: a floating window.
+    return cell;
+}
+void Grid::Observe(const RECT& frame,const RECT& work){
+    const Cell cell=Classify(frame,work);
+    if(!cell.side)return;
+    if(!column)column=cell.side<0?frame.right:frame.left;
+    auto& boundary=row[cell.side<0?0:1];
+    if(cell.row&&!boundary)boundary=cell.row<0?frame.bottom:frame.top;
+}
+RECT Tile(const RECT& work,bool right,int row,const Grid& grid,std::uint32_t leftShare){
+    RECT result=Tile(work,right,row,leftShare);
+    if(grid.column&&*grid.column>work.left&&*grid.column<work.right){
+        if(right)result.left=*grid.column;else result.right=*grid.column;
+    }
+    const auto& boundary=grid.row[right?1:0];
+    if(row&&boundary&&*boundary>work.top&&*boundary<work.bottom){
+        if(row<0)result.bottom=*boundary;else result.top=*boundary;
+    }
     return result;
 }
 std::optional<std::uint32_t> SharedSplit(const RECT& left,const RECT& right,const RECT& work){

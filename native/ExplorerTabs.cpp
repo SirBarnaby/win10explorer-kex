@@ -10,6 +10,7 @@
 #include "HeaderIntegration.h"
 #include "TabHeaderRenderer.h"
 #include "TabModel.h"
+#include "ViewCover.h"
 #include <algorithm>
 #include <atomic>
 #include <commctrl.h>
@@ -348,6 +349,83 @@ std::optional<MetadataResult> TakeMetadata(ULONGLONG ticket, ULONGLONG cookie)
     --metadataOutstanding;
     return result;
 }
+// Warm-up: a hovered tab's folder is listed once in the background, so the
+// Shell finds its entries in the file-system cache when the tab is chosen.
+// Only the newest request waits; a slow provider delays only this worker.
+std::mutex warmMutex;
+std::optional<Pidl> warmNext;
+bool warmRunning{};
+void WarmFolder(const Pidl &folder)
+{
+    ComPtr<IShellFolder> shell;
+    ComPtr<IEnumIDList> items;
+    if (FAILED(SHBindToObject(nullptr, folder.p, nullptr, IID_PPV_ARGS(&shell))) ||
+        shell->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN, &items) != S_OK ||
+        !items)
+        return;
+    PITEMID_CHILD child{};
+    for (unsigned n = 0; n < 20000 && items->Next(1, &child, nullptr) == S_OK; ++n)
+        CoTaskMemFree(child);
+}
+DWORD WINAPI WarmThread(void *context)
+{
+    HMODULE heldModule = static_cast<HMODULE>(context);
+    const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    for (;;)
+    {
+        std::optional<Pidl> folder;
+        {
+            std::lock_guard lock(warmMutex);
+            if (!warmNext)
+            {
+                warmRunning = false;
+                break;
+            }
+            folder = std::move(warmNext);
+            warmNext.reset();
+        }
+        try
+        {
+            if (SUCCEEDED(initialized) && *folder)
+                WarmFolder(*folder);
+        }
+        catch (...)
+        {
+            // Nothing escapes a native thread; a warm-up is only a hint.
+        }
+        MSG message{};
+        while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE))
+        {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    if (SUCCEEDED(initialized)) CoUninitialize();
+    --objectCount;
+    FreeLibraryAndExitThread(heldModule, 0);
+}
+void Warm(const Pidl &folder)
+{
+    if (!folder) return;
+    std::lock_guard lock(warmMutex);
+    try { warmNext = folder; }
+    catch (...) { return; }
+    if (warmRunning) return;
+    HMODULE held{};
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<PCWSTR>(&WarmThread), &held))
+        return;
+    ++objectCount;
+    warmRunning = true;
+    HANDLE thread = CreateThread(nullptr, 0, WarmThread, held, 0, nullptr);
+    if (!thread)
+    {
+        warmRunning = false;
+        --objectCount;
+        FreeLibrary(held);
+        return;
+    }
+    CloseHandle(thread);
+}
 Pidl CurrentFolder(IShellBrowser *browser)
 {
     ComPtr<IShellView> view;
@@ -384,6 +462,7 @@ struct Tab
     Pidl metadataExpected, metadataLoaded;
     ULONGLONG metadataGeneration{};
     bool metadataPending = false;
+    ULONGLONG warmed{}; // When its folder was last warmed from a hover.
 };
 const std::wstring &CachedName(const ViewState &state)
 {
@@ -1109,6 +1188,9 @@ class Controller final : public IObjectWithSite, public IAccessible, public IDro
     std::optional<ViewState> restoreState_;
     ULONGLONG restoreDeadline_{};
     HWND restoreView_{};
+    // Each tab's last picture covers the view the instant the tab is chosen.
+    cover::ViewCover cover_;
+    bool activatedOnPress_ = false;
     ComPtr<ViewEvents> viewEvents_;
     struct Pending
     {
@@ -1175,6 +1257,8 @@ class Controller final : public IObjectWithSite, public IAccessible, public IDro
     void ApplyRestore();
     void CancelRestore();
     bool IsViewInput(const MSG &) const;
+    HWND ViewWindow() const;
+    void WarmHovered(header::TargetId);
     bool HookedInput(const MSG &);
     bool Shortcut(UINT key, bool ctrl, bool shift, bool alt, bool repeated);
     bool BackspaceTravels(bool repeated);
@@ -1732,6 +1816,7 @@ void Controller::Enable(bool value)
         busyShown_ = false;
         detached_.reset();
         CancelRestore();
+        cover_.Clear();
         if (keyboard_)
         {
             UnhookWindowsHookEx(keyboard_);
@@ -1824,7 +1909,8 @@ void Controller::Layout(bool transient)
     }
     const int space=MulDiv(30,static_cast<int>(dpi_),96);
     header::Allocation allocation;
-    if(!header::Allocate(frame_,strip_,MulDiv(92,static_cast<int>(dpi_),96)+space*2,allocation,transient)){
+    if(!header::Allocate(frame_,strip_,MulDiv(92,static_cast<int>(dpi_),96)+space*2,allocation,transient,
+                         MulDiv(header::CompactTabDip,static_cast<int>(dpi_),96)+space*2)){
         patch::Log(L"ExplorerTabs",L"Native header allocation was unavailable; ordinary Explorer chrome was restored.");
         SetPropW(frame_,L"Win10NativePatch.TabsRejected.v2",reinterpret_cast<HANDLE>(4));
         if(!tearingDown_&&!closingFrame_&&!headerRetryDeadline_)headerRetryDeadline_=GetTickCount64()+2000;
@@ -1956,6 +2042,10 @@ bool Controller::Navigate(ULONGLONG id, size_t position, bool changeTab, bool re
     if (index<0 || position >= tabs_[index].history.size())
         return false;
     if(remember)Remember();
+    // The outgoing view is settled when no restore is still due; only then is
+    // its picture the tab as the user left it.
+    const HWND view=changeTab?ViewWindow():nullptr;
+    if(view&&!restoreState_&&CommittedId()!=id)cover_.Capture(CommittedId(),frame_,view);
     CancelRestore();
     index=Index(id);
     if(!enabled_||!browser_||pending_||index<0||position>=tabs_[index].history.size())return false;
@@ -1973,11 +2063,13 @@ bool Controller::Navigate(ULONGLONG id, size_t position, bool changeTab, bool re
     if(!pending_||pending_->id!=id)return false;
     const Pidl destination=pending_->expected;
     ComPtr<IShellBrowser> browser=browser_;
+    if(view&&cover_.Show(id,frame_,view))timing::Mark("cover", id);
     timing::Mark("browse", id, position);
     HRESULT hr = browser->BrowseObject(destination.p,
                                         SBSP_SAMEBROWSER | SBSP_ABSOLUTE | SBSP_CREATENOHISTORY | SBSP_PLAYNOSOUND);
     if (FAILED(hr))
     {
+        cover_.Hide();
         if(pending_&&pending_->id==id)pending_.reset();
         switching_.Forget(id);
         Layout();
@@ -2085,6 +2177,25 @@ void Controller::ApplyRestore()
     CancelRestore();
     timing::Mark("restore");
     Restore(browser.Get(),state);
+    cover_.Reveal();
+}
+HWND Controller::ViewWindow() const
+{
+    ComPtr<IShellView> view;
+    HWND window{};
+    if(browser_&&SUCCEEDED(browser_->QueryActiveShellView(&view)))view->GetWindow(&window);
+    return window;
+}
+void Controller::WarmHovered(header::TargetId target)
+{
+    if(target.kind!=header::TargetKind::Tab||target.tab==DisplayedId())return;
+    const int index=Index(target.tab);
+    if(index<0)return;
+    auto& tab=tabs_[index];
+    const ULONGLONG now=GetTickCount64();
+    if(tab.position>=tab.history.size()||(tab.warmed&&now-tab.warmed<30000))return;
+    tab.warmed=now;
+    Warm(tab.history[tab.position].folder);
 }
 bool Controller::IsViewInput(const MSG& message) const
 {
@@ -2168,6 +2279,7 @@ void Controller::Synchronize()
             // Navigated inside the tab (address bar, double-click, history):
             // a restore aimed at the previous folder no longer applies.
             if(restoreState_&&!Equal(restoreState_->folder,s.folder))CancelRestore();
+            cover_.Hide();
             t.history.erase(t.history.begin() + static_cast<ptrdiff_t>(t.position + 1), t.history.end());
             t.history.push_back(std::move(s));
             if (t.history.size() > MaxHistory)
@@ -2240,6 +2352,7 @@ void Controller::Close(size_t index,const std::vector<BYTE>* expected)
     if (closed_.size() > 32)
         closed_.erase(closed_.begin());
     switching_.Forget(id);
+    cover_.Forget(id);
     tabs_.erase(tabs_.begin() + static_cast<ptrdiff_t>(index));
     if (active_ > index)
         active_--;
@@ -2840,6 +2953,7 @@ void Controller::MouseMove(POINT point)
     {
         hotTarget_=target;
         InvalidateRect(strip_, nullptr, FALSE);
+        WarmHovered(target);
     }
     Tooltip(target);
     TRACKMOUSEEVENT t{sizeof(t), TME_LEAVE, strip_, 0};
@@ -2866,6 +2980,13 @@ void Controller::ButtonDown(UINT message, POINT point)
     dragStart_ = point;
     SetCapture(strip_);
     if(message==WM_LBUTTONDOWN&&hit==-4){ScrollRepeat(true);return;}
+    // A tab switches on press, as in browsers: the folder starts loading a
+    // click's length sooner. Release then only finishes a drag.
+    activatedOnPress_=false;
+    if(message==WM_LBUTTONDOWN&&pressedTarget_.kind==header::TargetKind::Tab){
+        const int index=Index(pressedTarget_.tab);
+        activatedOnPress_=index>=0&&Activate(static_cast<size_t>(index));
+    }
     if (hit == -1)
     {
         ReleaseCapture();
@@ -2894,7 +3015,8 @@ void Controller::LeftUp(POINT point)
     if(valid&&was.kind==header::TargetKind::Close&&!layout_.overflowing)lockedWidth_=layout_.tabWidth;
     // Scroll arrows act on press and repeat while held; release only stops them.
     const bool arrow=was.kind==header::TargetKind::ScrollLeft||was.kind==header::TargetKind::ScrollRight;
-    if(valid&&!arrow)InvokeTarget(was);
+    const bool switched=std::exchange(activatedOnPress_,false)&&was.kind==header::TargetKind::Tab;
+    if(valid&&!arrow&&!switched)InvokeTarget(was);
 }
 void Controller::MiddleUp(POINT point)
 {
@@ -3158,6 +3280,8 @@ LRESULT CALLBACK Controller::FrameProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_
         if (m == WM_SIZE || m == WM_WINDOWPOSCHANGED || m == WM_DPICHANGED)
         {
             if(m!=WM_WINDOWPOSCHANGED)self->lockedWidth_=0;
+            // A picture of the old size would sit wrongly over the new layout.
+            if(m!=WM_WINDOWPOSCHANGED||!(reinterpret_cast<const WINDOWPOS*>(l)->flags&SWP_NOSIZE))self->cover_.Hide();
             header::Invalidate(h);
             result = DefSubclassProc(h, m, w, l);
             self->Layout(true);
@@ -3334,6 +3458,17 @@ bool Controller::HookedInput(const MSG &message)
         eat = true;
     if (!eat && restoreState_ && IsViewInput(message))
         CancelRestore();
+    // The user acting anywhere in the window sees the real view at once.
+    if (!eat && cover_.Showing())
+        switch (message.message)
+        {
+        case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
+        case WM_KEYDOWN: case WM_SYSKEYDOWN:
+            cover_.Hide();
+            break;
+        default:
+            break;
+        }
     return eat;
 }
 LRESULT CALLBACK Controller::KeyProc(int code, WPARAM remove, LPARAM data)
@@ -3383,6 +3518,7 @@ HRESULT Controller::Invoke(DISPID id, REFIID, LCID, WORD flags, DISPPARAMS *para
     else if (id == DISPID_NAVIGATEERROR)
     {
         timing::Mark("naverror");
+        cover_.Hide();
         pending_.reset();
         switching_.Abandon();
         busyShown_ = false;
@@ -3576,6 +3712,7 @@ void Controller::NavigationDuty()
     const ULONGLONG elapsed=GetTickCount64()-pending_->start;
     if(elapsed>15000)
     {
+        cover_.Hide();
         pending_.reset();
         switching_.Abandon();
         busyShown_=false;

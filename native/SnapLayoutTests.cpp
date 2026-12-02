@@ -27,6 +27,27 @@ int wmain(int argc,wchar_t** argv){
     check("zero_width_work_does_not_measure",!snap::SharedSplit(RECT{},RECT{},RECT{}));
     auto odd=snap::SharedSplit(left,right,work);
     check("odd_width_measurement_round_trips_pixels",odd&&same(snap::Tile(work,false,0,*odd),left));
+    // Live grid: one snapped window whose inner edge was dragged.
+    RECT screen{0,0,1000,800};
+    snap::Grid wide;wide.Observe(RECT{0,0,600,800},screen);
+    check("resized_left_window_sets_column",wide.column&&*wide.column==600);
+    check("right_half_fills_beside_resized_left",same(snap::Tile(screen,true,0,wide),RECT{600,0,1000,800}));
+    check("top_right_fills_beside_resized_left",same(snap::Tile(screen,true,-1,wide),RECT{600,0,1000,400}));
+    check("same_column_keeps_resized_width",same(snap::Tile(screen,false,1,wide),RECT{0,400,600,800}));
+    check("grid_wins_over_saved_share",same(snap::Tile(screen,true,0,wide,3000),RECT{600,0,1000,800}));
+    snap::Grid empty;
+    check("empty_grid_uses_saved_share",same(snap::Tile(screen,true,0,empty,3000),snap::Tile(screen,true,0,3000)));
+    snap::Grid cells;cells.Observe(RECT{700,0,1000,300},screen);
+    check("right_top_cell_sets_column_and_row",cells.column&&*cells.column==700&&cells.row[1]&&*cells.row[1]==300&&!cells.row[0]);
+    check("bottom_right_fills_under_resized_cell",same(snap::Tile(screen,true,1,cells),RECT{700,300,1000,800}));
+    check("left_column_rows_stay_in_middle",same(snap::Tile(screen,false,-1,cells),RECT{0,0,700,400}));
+    snap::Grid first;first.Observe(RECT{0,0,550,800},screen);first.Observe(RECT{450,0,1000,800},screen);
+    check("topmost_snapped_window_wins",first.column&&*first.column==550);
+    snap::Grid floating;floating.Observe(RECT{0,200,400,500},screen);floating.Observe(RECT{100,100,600,700},screen);floating.Observe(screen,screen);
+    check("floating_and_full_windows_are_ignored",!floating.column&&!floating.row[0]&&!floating.row[1]);
+    check("classify_resized_cells",snap::Classify(RECT{0,0,640,800},screen).side==-1&&snap::Classify(RECT{0,0,640,800},screen).row==0&&
+        snap::Classify(RECT{640,0,1000,330},screen).side==1&&snap::Classify(RECT{640,0,1000,330},screen).row==-1&&
+        snap::Classify(RECT{0,330,640,800},screen).row==1&&snap::Classify(RECT{0,330,640,700},screen).side==0);
     std::wstring key=L"Software\\Win10NativePatch\\Tests\\Split-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
     snap::Preferences preferences(key);
     check("missing_display_defaults_to_half",preferences.Load(L"display-a")==5000);

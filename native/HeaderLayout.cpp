@@ -74,12 +74,14 @@ LayoutState BuildLayout(const Allocation& allocation,std::span<const std::uint64
     const int height=allocation.bounds.bottom-allocation.bounds.top;
     const int unit=MulDiv(ControlDip,dpi,96);
     const int minimum=MulDiv(TabMinimumDip,dpi,96),maximum=MulDiv(TabMaximumDip,dpi,96);
-    // The allocation request reserves one 92 DIP tab plus the two controls.
-    const int usable=MulDiv(92,dpi,96);
+    // The allocation request reserves one 92 DIP tab plus the two controls; a
+    // held caption (see header::Allocate) goes down to one compact tab.
+    const int usable=MulDiv(allocation.held?CompactTabDip:92,dpi,96);
     if(allocation.region==Region::Unavailable||ids.empty()||width<usable+unit*2||height<=0)return result;
     result.viewport={0,0,width,height};
     const int count=static_cast<int>(ids.size()),available=width-unit*2;
-    const int tabWidth=input.lockedWidth>0?input.lockedWidth:std::clamp(available/count,minimum,maximum);
+    // Narrower than one minimum tab: the one tab shown fills the space exactly.
+    const int tabWidth=input.lockedWidth>0?input.lockedWidth:std::clamp(available/count,std::min(minimum,available),maximum);
     result.overflowing=static_cast<long long>(tabWidth)*count>available;
     // Scroll arrows appear while overflowing when one minimum tab still fits
     // between them; the new-tab button then pins to the right end.
@@ -102,7 +104,7 @@ LayoutState BuildLayout(const Allocation& allocation,std::span<const std::uint64
     result.tabs.reserve(ids.size());
     for(size_t i=0;i<ids.size();++i){
         TabGeometry tab;tab.id=ids[i];tab.x=static_cast<int>(i)*tabWidth;
-        tab.showClose=!narrow||ids[i]==active;
+        tab.showClose=(!narrow||ids[i]==active)&&tabWidth>=unit*2;
         const int left=area.left+tab.x-scroll,right=left+tabWidth;
         if(right>area.left&&left<area.right){
             if(!anyVisible){result.firstVisible=i;anyVisible=true;}

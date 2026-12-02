@@ -28,6 +28,7 @@ struct Allocation {
     std::uint64_t owner{}; // Distinguishes detach/re-attach even if HWND/revision repeat.
     std::uint64_t revision{};
     UINT dpi{96};
+    bool held{}; // Caption kept below the preferred width; lay out compactly.
 };
 struct TabGeometry {
     std::uint64_t id{};
@@ -45,6 +46,8 @@ struct LayoutInput {
     int lockedWidth{};     // Non-zero while closing with the mouse keeps widths.
     bool revealActive{true};
 };
+// Compact caption strip: the two controls plus one tab of at least this width.
+inline constexpr int CompactTabDip = 40;
 struct LayoutState {
     Allocation allocation;
     RECT viewport{}, newTab{}, overflow{};

@@ -74,6 +74,14 @@ int main() {
     auto reordered=header::BuildLayout(Row(600,30),std::vector<std::uint64_t>{505,101},505);
     Check("reorder preserves target identity independently of its index",reordered.Hit({10,10})==header::TargetId{header::TargetKind::Tab,505});
     Check("undersized allocation publishes no targets",!header::BuildLayout(Row(151,30),two,101).Usable());
+    // ---- Held caption (a contextual ribbon group narrowed the caption) ----
+    auto heldRow=[](int width){auto a=Row(width,30);a.region=header::Region::Caption;a.held=true;return a;};
+    auto held=header::BuildLayout(heldRow(110),two,505);
+    Check("held caption stays usable below the preferred width",held.Usable());
+    Check("held caption shows the active tab filling the space",held.Find(505)->Visible()&&held.tabWidth==50&&Rect(held.Find(505)->bounds,0,0,50,30));
+    Check("held caption keeps new tab and tab list",Rect(held.newTab,50,0,80,30)&&Rect(held.overflow,80,0,110,30));
+    Check("tiny held tab hides its close button",!held.Find(505)->showClose&&held.Hit({45,10})==header::TargetId{header::TargetKind::Tab,505});
+    Check("held caption still has a floor",!header::BuildLayout(heldRow(99),two,505).Usable());
     // ---- Overflow (R7-R10) ----
     std::vector<std::uint64_t> ids;for(unsigned i=1;i<=500;++i)ids.push_back(i);
     for(const UINT dpi:{96u,120u,144u,192u}){
