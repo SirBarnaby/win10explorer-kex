@@ -2197,6 +2197,17 @@ void Controller::WarmHovered(header::TargetId target)
     tab.warmed=now;
     Warm(tab.history[tab.position].folder);
 }
+bool IsModifier(UINT key)
+{
+    switch(key)
+    {
+    case VK_SHIFT: case VK_CONTROL: case VK_MENU: case VK_LWIN: case VK_RWIN:
+    case VK_LSHIFT: case VK_RSHIFT: case VK_LCONTROL: case VK_RCONTROL: case VK_LMENU: case VK_RMENU:
+        return true;
+    default:
+        return false;
+    }
+}
 bool Controller::IsViewInput(const MSG& message) const
 {
     if(!restoreView_||!(message.hwnd==restoreView_||IsChild(restoreView_,message.hwnd)))return false;
@@ -2206,14 +2217,7 @@ bool Controller::IsViewInput(const MSG& message) const
     case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
         return true;
     case WM_KEYDOWN: case WM_SYSKEYDOWN:
-        switch(message.wParam)
-        {
-        case VK_SHIFT: case VK_CONTROL: case VK_MENU: case VK_LWIN: case VK_RWIN:
-        case VK_LSHIFT: case VK_RSHIFT: case VK_LCONTROL: case VK_RCONTROL: case VK_LMENU: case VK_RMENU:
-            return false;
-        default:
-            return true;
-        }
+        return !IsModifier(static_cast<UINT>(message.wParam));
     default:
         return false;
     }
@@ -3464,7 +3468,9 @@ bool Controller::HookedInput(const MSG &message)
         {
         case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
         case WM_KEYDOWN: case WM_SYSKEYDOWN:
-            cover_.Hide();
+            // Held modifiers repeat while Ctrl+Tab cycles; only real keys count.
+            if (!IsModifier(static_cast<UINT>(message.wParam)))
+                cover_.Hide();
             break;
         default:
             break;

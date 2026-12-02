@@ -12,7 +12,7 @@ HINSTANCE Module(){
 }
 // The view's rectangle in its frame's client coordinates.
 bool ViewRect(HWND frame,HWND view,RECT& out){
-    if(!frame||!view||!IsWindowVisible(view)||!GetWindowRect(view,&out))return false;
+    if(!frame||!view||IsIconic(frame)||!IsWindowVisible(view)||!GetWindowRect(view,&out))return false;
     MapWindowPoints(nullptr,frame,reinterpret_cast<POINT*>(&out),2);
     return out.right>out.left&&out.bottom>out.top;
 }
