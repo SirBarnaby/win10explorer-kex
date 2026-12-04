@@ -49,16 +49,16 @@ int wmain(int argc,wchar_t** argv){
         snap::Classify(RECT{640,0,1000,330},screen).side==1&&snap::Classify(RECT{640,0,1000,330},screen).row==-1&&
         snap::Classify(RECT{0,330,640,800},screen).row==1&&snap::Classify(RECT{0,330,640,700},screen).side==0);
     // Divider drags.
-    const SIZE small{100,100};
+    const SIZE minSize{100,100};
     RECT leftHalf{0,0,600,800},topRight{600,0,1000,400},bottomRight{600,400,1000,800};
     auto pair=snap::Linked(leftHalf,RECT{600,0,1000,800},screen);
     check("column_bar_links_side_by_side_pair",pair.edge[0]==&RECT::right&&!pair.edge[1]&&!pair.edge[2]&&!pair.edge[3]);
-    check("column_bar_moves_partner",same(snap::Follow(RECT{600,0,1000,800},pair,RECT{0,0,700,800},small),RECT{700,0,1000,800}));
+    check("column_bar_moves_partner",same(snap::Follow(RECT{600,0,1000,800},pair,RECT{0,0,700,800},minSize),RECT{700,0,1000,800}));
     check("column_bar_moves_both_corners",snap::Linked(leftHalf,topRight,screen).edge[0]==&RECT::right&&snap::Linked(leftHalf,bottomRight,screen).edge[0]==&RECT::right);
     auto stack=snap::Linked(topRight,bottomRight,screen);
     check("row_bar_links_stacked_pair",stack.edge[1]==&RECT::bottom&&stack.edge[0]==&RECT::left&&!stack.edge[2]&&!stack.edge[3]);
-    check("row_bar_moves_bottom_window",same(snap::Follow(bottomRight,stack,RECT{600,0,1000,250},small),RECT{600,250,1000,800}));
-    check("dragging_bottom_window_top_moves_top_window",same(snap::Follow(topRight,snap::Linked(bottomRight,topRight,screen),RECT{600,520,1000,800},small),RECT{600,0,1000,520}));
+    check("row_bar_moves_bottom_window",same(snap::Follow(bottomRight,stack,RECT{600,0,1000,250},minSize),RECT{600,250,1000,800}));
+    check("dragging_bottom_window_top_moves_top_window",same(snap::Follow(topRight,snap::Linked(bottomRight,topRight,screen),RECT{600,520,1000,800},minSize),RECT{600,0,1000,520}));
     const auto across=snap::Linked(topRight,RECT{0,400,600,800},screen);
     check("row_bar_ignores_other_column",!across.edge[1]&&!across.edge[3]&&across.edge[2]==&RECT::left);
     RECT topLeft{0,0,600,400},bottomLeft{0,400,600,800};
