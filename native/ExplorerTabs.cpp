@@ -355,17 +355,36 @@ std::optional<MetadataResult> TakeMetadata(ULONGLONG ticket, ULONGLONG cookie)
 std::mutex warmMutex;
 std::optional<Pidl> warmNext;
 bool warmRunning{};
+// Bumped when any tab navigates: a warm-up still listing then stops, so it
+// never competes with the real listing of the folder it was warming.
+std::atomic<unsigned> warmEpoch{};
 void WarmFolder(const Pidl &folder)
 {
+    const unsigned epoch = warmEpoch.load();
+    // Only file-system folders gain from a warm cache; network, archive and
+    // library folders would be listed twice for nothing.
+    ComPtr<IShellItem> item;
+    SFGAOF attributes{};
+    if (FAILED(SHCreateItemFromIDList(folder.p, IID_PPV_ARGS(&item))) ||
+        FAILED(item->GetAttributes(SFGAO_FILESYSTEM, &attributes)) || !(attributes & SFGAO_FILESYSTEM))
+        return;
     ComPtr<IShellFolder> shell;
     ComPtr<IEnumIDList> items;
     if (FAILED(SHBindToObject(nullptr, folder.p, nullptr, IID_PPV_ARGS(&shell))) ||
         shell->EnumObjects(nullptr, SHCONTF_FOLDERS | SHCONTF_NONFOLDERS | SHCONTF_INCLUDEHIDDEN, &items) != S_OK ||
         !items)
         return;
-    PITEMID_CHILD child{};
-    for (unsigned n = 0; n < 20000 && items->Next(1, &child, nullptr) == S_OK; ++n)
-        CoTaskMemFree(child);
+    PITEMID_CHILD children[64]{};
+    for (unsigned n = 0; n < 20000 && warmEpoch.load() == epoch;)
+    {
+        ULONG fetched{};
+        const HRESULT result = items->Next(ARRAYSIZE(children), children, &fetched);
+        for (ULONG i = 0; i < fetched; ++i)
+            CoTaskMemFree(children[i]);
+        n += fetched;
+        if (result != S_OK || !fetched)
+            break;
+    }
 }
 DWORD WINAPI WarmThread(void *context)
 {
@@ -1261,6 +1280,7 @@ class Controller final : public IObjectWithSite, public IAccessible, public IDro
     void CancelRestore();
     bool IsViewInput(const MSG &) const;
     HWND ViewWindow() const;
+    bool Animate() const;
     void WarmHovered(header::TargetId);
     bool HookedInput(const MSG &);
     bool Shortcut(UINT key, bool ctrl, bool shift, bool alt, bool repeated);
@@ -1976,9 +1996,7 @@ bool Controller::Render()
     visual.busyTab=busyShown_?DisplayedId():0;
     visual.canCreate=tabs_.size()<MaxTabs;
     visual.hot=hotTarget_;visual.pressed=pressedTarget_;visual.focus=focusedTarget_;
-    BOOL systemMotion=TRUE;
-    if(!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&systemMotion,0))systemMotion=TRUE;
-    visual.animate=motion_&&systemMotion;
+    visual.animate=Animate();
     if(reordering_){visual.dragTab=dragTab_;visual.dragX=dragX_;}
     // Keep metadata-owned HICONs alive across graphics/COM calls and use one
     // copied model/layout for the complete draw.
@@ -2047,6 +2065,7 @@ bool Controller::Navigate(ULONGLONG id, size_t position, bool changeTab, bool re
     if(remember)Remember();
     // The outgoing view is settled when no restore is still due; only then is
     // its picture the tab as the user left it.
+    ++warmEpoch;
     const HWND view=changeTab?ViewWindow():nullptr;
     if(view&&!restoreState_&&CommittedId()!=id)cover_.Capture(CommittedId(),frame_,view);
     CancelRestore();
@@ -2066,7 +2085,7 @@ bool Controller::Navigate(ULONGLONG id, size_t position, bool changeTab, bool re
     if(!pending_||pending_->id!=id)return false;
     const Pidl destination=pending_->expected;
     ComPtr<IShellBrowser> browser=browser_;
-    if(view&&cover_.Show(id,frame_,view))timing::Mark("cover", id);
+    if(view&&cover_.Show(id,frame_,view,Animate()))timing::Mark("cover", id);
     timing::Mark("browse", id, position);
     HRESULT hr = browser->BrowseObject(destination.p,
                                         SBSP_SAMEBROWSER | SBSP_ABSOLUTE | SBSP_CREATENOHISTORY | SBSP_PLAYNOSOUND);
@@ -2146,7 +2165,7 @@ void Controller::DrainCommands()
 void Controller::BeginRestore(const ViewState& state)
 {
     CancelRestore();
-    if(!browser_||!frame_)return;
+    if(!browser_||!frame_){cover_.Reveal();return;}
     restoreState_=state;
     restoreDeadline_=GetTickCount64()+1500;
     ComPtr<IShellView> view;
@@ -2181,6 +2200,13 @@ void Controller::ApplyRestore()
     timing::Mark("restore");
     Restore(browser.Get(),state);
     cover_.Reveal();
+}
+// Tab motion is on in our settings and in Windows' animation setting.
+bool Controller::Animate() const
+{
+    BOOL systemMotion=TRUE;
+    if(!SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&systemMotion,0))systemMotion=TRUE;
+    return motion_&&systemMotion;
 }
 HWND Controller::ViewWindow() const
 {
@@ -2225,9 +2251,10 @@ bool IsModifier(UINT key)
         return false;
     }
 }
-bool Controller::IsViewInput(const MSG& message) const
+// A press, wheel turn or real key (held modifiers repeat while Ctrl+Tab
+// cycles, so they do not count).
+bool IsUserInput(const MSG& message)
 {
-    if(!restoreView_||!(message.hwnd==restoreView_||IsChild(restoreView_,message.hwnd)))return false;
     switch(message.message)
     {
     case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_LBUTTONDBLCLK:
@@ -2238,6 +2265,10 @@ bool Controller::IsViewInput(const MSG& message) const
     default:
         return false;
     }
+}
+bool Controller::IsViewInput(const MSG& message) const
+{
+    return restoreView_&&(message.hwnd==restoreView_||IsChild(restoreView_,message.hwnd))&&IsUserInput(message);
 }
 void Controller::Synchronize()
 {
@@ -2254,6 +2285,7 @@ void Controller::Synchronize()
         if (index<0)
         {
             pending_.reset();
+            cover_.Hide();
             switching_.Abandon();
             Layout();
             return;
@@ -3460,8 +3492,7 @@ bool Controller::BackspaceTravels(bool repeated)
     // Explorer editors share DirectUI hosts. Ask the actual folder view for its
     // focus path rather than guessing an editor class name or taking over the
     // whole frame.
-    ComPtr<IShellView> view;HWND viewWindow{};const HWND focus=GetFocus();
-    if(browser_&&SUCCEEDED(browser_->QueryActiveShellView(&view)))view->GetWindow(&viewWindow);
+    const HWND viewWindow=ViewWindow(),focus=GetFocus();
     GUITHREADINFO info{sizeof(info)};GetGUIThreadInfo(ownerThread_,&info);
     wchar_t name[64]{};GetClassNameW(focus,name,64);
     const bool editor=info.hwndCaret||!_wcsicmp(name,L"Edit")||!_wcsnicmp(name,L"RichEdit",8);
@@ -3504,18 +3535,8 @@ bool Controller::HookedInput(const MSG &message)
     if (!eat && restoreState_ && IsViewInput(message))
         CancelRestore();
     // The user acting anywhere in the window sees the real view at once.
-    if (!eat && cover_.Showing())
-        switch (message.message)
-        {
-        case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN: case WM_MOUSEWHEEL: case WM_MOUSEHWHEEL:
-        case WM_KEYDOWN: case WM_SYSKEYDOWN:
-            // Held modifiers repeat while Ctrl+Tab cycles; only real keys count.
-            if (!IsModifier(static_cast<UINT>(message.wParam)))
-                cover_.Hide();
-            break;
-        default:
-            break;
-        }
+    if (!eat && cover_.Showing() && IsUserInput(message))
+        cover_.Hide();
     return eat;
 }
 LRESULT CALLBACK Controller::KeyProc(int code, WPARAM remove, LPARAM data)

@@ -1,7 +1,6 @@
 #include "ViewCover.h"
 #include <algorithm>
 #include <string>
-#include <utility>
 
 namespace cover {
 namespace {
@@ -17,9 +16,18 @@ bool ViewRect(HWND frame,HWND view,RECT& out){
     MapWindowPoints(nullptr,frame,reinterpret_cast<POINT*>(&out),2);
     return out.right>out.left&&out.bottom>out.top;
 }
-bool Animations(){
-    BOOL enabled=TRUE;
-    return !SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0)||enabled;
+// Registered once per module load; the name carries the instance so an old
+// and a new copy of the DLL in one Explorer never share a window procedure.
+const wchar_t* WindowClass(WNDPROC proc){
+    static const std::wstring name=[proc]{
+        const HINSTANCE instance=Module();
+        std::wstring n=L"Win10NativePatch.ViewCover.v1."+std::to_wstring(reinterpret_cast<ULONG_PTR>(instance));
+        WNDCLASSEXW wc{sizeof(wc)};
+        wc.lpfnWndProc=proc;wc.hInstance=instance;wc.lpszClassName=n.c_str();
+        RegisterClassExW(&wc);
+        return n;
+    }();
+    return name.c_str();
 }
 }
 void ViewCover::Capture(std::uint64_t tab,HWND frame,HWND view){
@@ -27,10 +35,15 @@ void ViewCover::Capture(std::uint64_t tab,HWND frame,HWND view){
     // While the cover shows, the pixels under it are not the tab's view.
     if(!tab||Showing()||!ViewRect(frame,view,r))return;
     const SIZE size{r.right-r.left,r.bottom-r.top};
+    const UINT dpi=GetDpiForWindow(view);
     HDC source=GetDC(frame);
     if(!source)return;
+    // A tab left again at the same size reuses its bitmap: no new allocation
+    // on the click that switches tabs.
+    const auto old=pictures_.find(tab);
+    const bool reuse=old!=pictures_.end()&&old->second.size.cx==size.cx&&old->second.size.cy==size.cy&&old->second.dpi==dpi;
     HDC memory=CreateCompatibleDC(source);
-    HBITMAP bitmap=memory?CreateCompatibleBitmap(source,size.cx,size.cy):nullptr;
+    HBITMAP bitmap=!memory?nullptr:reuse?old->second.bitmap:CreateCompatibleBitmap(source,size.cx,size.cy);
     bool copied=false;
     if(bitmap){
         HGDIOBJ previous=SelectObject(memory,bitmap);
@@ -40,30 +53,32 @@ void ViewCover::Capture(std::uint64_t tab,HWND frame,HWND view){
     }
     if(memory)DeleteDC(memory);
     ReleaseDC(frame,source);
+    if(reuse){
+        if(copied)old->second.used=GetTickCount64();else Forget(tab);
+        return;
+    }
     if(!copied){if(bitmap)DeleteObject(bitmap);return;}
     Forget(tab);
-    pictures_[tab]={bitmap,size,GetDpiForWindow(view),GetTickCount64()};
+    pictures_[tab]={bitmap,size,dpi,GetTickCount64()};
     Evict();
 }
-bool ViewCover::Show(std::uint64_t tab,HWND frame,HWND view){
+bool ViewCover::Show(std::uint64_t tab,HWND frame,HWND view,bool animate){
     Hide();
+    animate_=animate;
     RECT r{};
     const auto found=pictures_.find(tab);
     if(found==pictures_.end()||!ViewRect(frame,view,r)||found->second.size.cx!=r.right-r.left||
        found->second.size.cy!=r.bottom-r.top||found->second.dpi!=GetDpiForWindow(view))return false;
-    const HINSTANCE instance=Module();
-    static const std::wstring name=L"Win10NativePatch.ViewCover.v1."+std::to_wstring(reinterpret_cast<ULONG_PTR>(instance));
-    WNDCLASSEXW wc{sizeof(wc)};
-    wc.lpfnWndProc=Proc;wc.hInstance=instance;wc.lpszClassName=name.c_str();
-    RegisterClassExW(&wc);
+    const wchar_t* name=WindowClass(Proc);
     // A layered child is composed by DWM above its siblings, so Explorer's
     // own repaints underneath cannot draw over it; it also fades cheaply.
-    constexpr DWORD style=WS_CHILD|WS_CLIPSIBLINGS;
-    window_=CreateWindowExW(WS_EX_LAYERED|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE,name.c_str(),L"",style,
-                            0,0,0,0,frame,nullptr,instance,this);
-    layered_=window_!=nullptr;
-    if(!window_)window_=CreateWindowExW(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE,name.c_str(),L"",style,
-                                        0,0,0,0,frame,nullptr,instance,this);
+    // Without layering the cover still shows, and is removed without a fade.
+    for(const DWORD layered:{static_cast<DWORD>(WS_EX_LAYERED),DWORD{}}){
+        window_=CreateWindowExW(layered|WS_EX_TRANSPARENT|WS_EX_NOACTIVATE,name,L"",WS_CHILD|WS_CLIPSIBLINGS,
+                                0,0,0,0,frame,nullptr,Module(),this);
+        layered_=layered!=0;
+        if(window_)break;
+    }
     if(!window_)return false;
     found->second.used=GetTickCount64();
     shownTab_=tab;
@@ -75,7 +90,7 @@ bool ViewCover::Show(std::uint64_t tab,HWND frame,HWND view){
 }
 void ViewCover::Reveal(){
     if(!Showing()||fading_)return;
-    if(!layered_||!Animations()){Hide();return;}
+    if(!layered_||!animate_){Hide();return;}
     fading_=true;fadeStart_=GetTickCount64();
     SetTimer(window_,FadeTimer,15,nullptr);
 }
@@ -89,8 +104,8 @@ void ViewCover::Step(){
 void ViewCover::Hide(){
     // Destroyed, not hidden: no layered child stays on the frame between
     // switches, so resizing and moving the window carry nothing extra.
-    shownTab_=0;fading_=false;
-    if(window_)DestroyWindow(std::exchange(window_,nullptr));
+    // WM_NCDESTROY clears the state, also when the frame destroys the cover.
+    if(window_)DestroyWindow(window_);
 }
 void ViewCover::Forget(std::uint64_t tab){
     if(tab==shownTab_)Hide();

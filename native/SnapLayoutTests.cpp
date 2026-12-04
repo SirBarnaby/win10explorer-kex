@@ -48,6 +48,26 @@ int wmain(int argc,wchar_t** argv){
     check("classify_resized_cells",snap::Classify(RECT{0,0,640,800},screen).side==-1&&snap::Classify(RECT{0,0,640,800},screen).row==0&&
         snap::Classify(RECT{640,0,1000,330},screen).side==1&&snap::Classify(RECT{640,0,1000,330},screen).row==-1&&
         snap::Classify(RECT{0,330,640,800},screen).row==1&&snap::Classify(RECT{0,330,640,700},screen).side==0);
+    // Divider drags.
+    const SIZE small{100,100};
+    RECT leftHalf{0,0,600,800},topRight{600,0,1000,400},bottomRight{600,400,1000,800};
+    auto pair=snap::Linked(leftHalf,RECT{600,0,1000,800},screen);
+    check("column_bar_links_side_by_side_pair",pair.edge[0]==&RECT::right&&!pair.edge[1]&&!pair.edge[2]&&!pair.edge[3]);
+    check("column_bar_moves_partner",same(snap::Follow(RECT{600,0,1000,800},pair,RECT{0,0,700,800},small),RECT{700,0,1000,800}));
+    check("column_bar_moves_both_corners",snap::Linked(leftHalf,topRight,screen).edge[0]==&RECT::right&&snap::Linked(leftHalf,bottomRight,screen).edge[0]==&RECT::right);
+    auto stack=snap::Linked(topRight,bottomRight,screen);
+    check("row_bar_links_stacked_pair",stack.edge[1]==&RECT::bottom&&stack.edge[0]==&RECT::left&&!stack.edge[2]&&!stack.edge[3]);
+    check("row_bar_moves_bottom_window",same(snap::Follow(bottomRight,stack,RECT{600,0,1000,250},small),RECT{600,250,1000,800}));
+    check("dragging_bottom_window_top_moves_top_window",same(snap::Follow(topRight,snap::Linked(bottomRight,topRight,screen),RECT{600,520,1000,800},small),RECT{600,0,1000,520}));
+    const auto across=snap::Linked(topRight,RECT{0,400,600,800},screen);
+    check("row_bar_ignores_other_column",!across.edge[1]&&!across.edge[3]&&across.edge[2]==&RECT::left);
+    RECT topLeft{0,0,600,400},bottomLeft{0,400,600,800};
+    auto grid=snap::Linked(topLeft,bottomLeft,screen);
+    check("column_bar_keeps_column_straight",grid.edge[2]==&RECT::right&&grid.edge[1]==&RECT::bottom);
+    check("work_area_edges_never_link",!snap::Linked(RECT{0,0,1000,800},leftHalf,screen).Any());
+    check("unrelated_window_does_not_follow",!snap::Linked(leftHalf,RECT{650,100,950,700},screen).Any());
+    check("minimum_size_stops_follower",same(snap::Follow(RECT{600,0,1000,800},pair,RECT{0,0,950,800},SIZE{200,100}),RECT{800,0,1000,800}));
+    check("minimum_height_stops_follower",same(snap::Follow(bottomRight,stack,RECT{600,0,1000,780},SIZE{100,150}),RECT{600,650,1000,800}));
     std::wstring key=L"Software\\Win10NativePatch\\Tests\\Split-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
     snap::Preferences preferences(key);
     check("missing_display_defaults_to_half",preferences.Load(L"display-a")==5000);

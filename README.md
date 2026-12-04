@@ -111,7 +111,8 @@ The recording uses Ctrl+Alt+Win+Arrow, the shortcut the swipes are bound to.
 
 - Swipes never minimize or centre a window.
 - A snap fills the space the other snapped windows leave. Snap a window left, drag its right edge, and the next window snapped right or into a right corner takes exactly the rest of the screen.
-- Drag Windows' divider between two snapped windows and later snaps on that display reuse the split.
+- Drag the bar between snapped windows and the windows beside it follow, in both directions: the bar between a left and a right window moves every snapped window on that line, and the bar between a top and a bottom window resizes both windows of that column. A window stops at its own minimum size.
+- After you drag the bar between a left and a right window, later snaps on that display reuse the split.
 - It needs a Precision Touchpad. Without one, **Optional keyboard shortcuts** in Options makes Ctrl+Alt+Win+Arrow do the same; Win+Arrow keeps its Windows behaviour.
 - **Restore previous gestures** in Options puts back the three-finger gestures you had before.
 - It runs as its own hidden program, `NativeSnap.exe`, only while it is turned on.

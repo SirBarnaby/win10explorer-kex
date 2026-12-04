@@ -24,6 +24,20 @@ struct Grid {
     // the top of the z-order down.
     void Observe(const RECT& frame,const RECT& work);
 };
+// Divider drags. While the user drags an edge of a snapped frame, the snapped
+// neighbours that share one of its inner edges follow it. A column line (the
+// vertical bar) moves every frame on it, in both columns; a row line (the
+// bar between a top and a bottom window) moves the frames of that column only.
+// For each edge of the neighbour (left, top, right, bottom) the link names
+// the dragged frame's edge it follows, or nullptr.
+struct Link {
+    LONG RECT::* edge[4]{};
+    bool Any() const {return edge[0]||edge[1]||edge[2]||edge[3];}
+};
+Link Linked(const RECT& dragged,const RECT& other,const RECT& work,int tolerance=3);
+// The neighbour's frame for the dragged frame's current position. Linked edges
+// stop where the neighbour would get smaller than `minimum` (visible frame).
+RECT Follow(const RECT& other,const Link& link,const RECT& dragged,SIZE minimum);
 // A tile that fills the space the grid leaves; missing boundaries fall back
 // to the saved share and the middle of the work area.
 RECT Tile(const RECT& work,bool right,int row,const Grid& grid,std::uint32_t leftShare=DefaultShare);

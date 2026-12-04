@@ -18,7 +18,8 @@ public:
     // Copies what `view` shows now (frame is its top-level window).
     void Capture(std::uint64_t tab,HWND frame,HWND view);
     // Covers `view` with the tab's picture; false when none fits its size.
-    bool Show(std::uint64_t tab,HWND frame,HWND view);
+    // With !animate (tab motion or Windows animations off) it never fades.
+    bool Show(std::uint64_t tab,HWND frame,HWND view,bool animate);
     void Reveal();   // The real view is ready: fade the cover out.
     void Hide();     // Remove the cover at once (input, resize, failure).
     void Forget(std::uint64_t tab);
@@ -37,6 +38,6 @@ private:
     HWND window_{};
     std::uint64_t shownTab_{};
     ULONGLONG fadeStart_{};
-    bool fading_{},layered_{};
+    bool fading_{},layered_{},animate_{true};
 };
 }

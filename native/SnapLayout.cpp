@@ -39,6 +39,32 @@ void Grid::Observe(const RECT& frame,const RECT& work){
     auto& boundary=row[cell.side<0?0:1];
     if(cell.row&&!boundary)boundary=cell.row<0?frame.bottom:frame.top;
 }
+Link Linked(const RECT& dragged,const RECT& other,const RECT& work,int tolerance){
+    Link link;
+    auto touch=[&](LONG a,LONG b){return std::abs(a-b)<=tolerance;};
+    // Column lines: the dragged frame's left/right edge when it is inside the work area.
+    for(const auto source:{&RECT::left,&RECT::right}){
+        const LONG x=dragged.*source;
+        if(touch(x,work.left)||touch(x,work.right))continue;
+        if(touch(other.left,x))link.edge[0]=source;
+        if(touch(other.right,x))link.edge[2]=source;
+    }
+    // Row lines stay inside the dragged frame's column: the window below
+    // follows the dragged bottom edge, the window above its top edge.
+    if(other.left>=dragged.right-tolerance||other.right<=dragged.left+tolerance)return link;
+    auto inside=[&](LONG y){return !touch(y,work.top)&&!touch(y,work.bottom);};
+    if(inside(dragged.bottom)&&touch(other.top,dragged.bottom))link.edge[1]=&RECT::bottom;
+    if(inside(dragged.top)&&touch(other.bottom,dragged.top))link.edge[3]=&RECT::top;
+    return link;
+}
+RECT Follow(const RECT& other,const Link& link,const RECT& dragged,SIZE minimum){
+    RECT r=other;
+    if(link.edge[0])r.left=std::min(dragged.*link.edge[0],r.right-minimum.cx);
+    if(link.edge[2])r.right=std::max(dragged.*link.edge[2],r.left+minimum.cx);
+    if(link.edge[1])r.top=std::min(dragged.*link.edge[1],r.bottom-minimum.cy);
+    if(link.edge[3])r.bottom=std::max(dragged.*link.edge[3],r.top+minimum.cy);
+    return r;
+}
 RECT Tile(const RECT& work,bool right,int row,const Grid& grid,std::uint32_t leftShare){
     RECT result=Tile(work,right,row,leftShare);
     if(grid.column&&*grid.column>work.left&&*grid.column<work.right){

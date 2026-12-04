@@ -14,6 +14,7 @@
 #define WINVER 0x0A00
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
+#include <timeapi.h>
 #include <shellapi.h>
 #include <dwmapi.h>
 #include <algorithm>
@@ -26,6 +27,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -35,7 +37,7 @@ enum class Action { Left, Right, Up, Down };
 struct State { DWORD pid{};HANDLE marker{}; RECT last{}, beforeMaximize{}; int side{}, row{}; bool maximized{}; };
 struct Bounds { RECT outer{}, frame{}, work{}, monitor{}; HMONITOR display{}; };
 struct Target {HWND window{};DWORD pid{};FILETIME created{};HANDLE marker{};};
-struct Request {Target target;Action action;ULONGLONG queued{};};
+struct Request {Target target;Action action;};
 std::deque<Request> requests;
 bool stopping=false;
 std::map<HWND,HANDLE> targetMarkers;
@@ -54,8 +56,11 @@ std::wstring lastError;
 using IsWindowArrangedFn = BOOL(WINAPI*)(HWND);
 IsWindowArrangedFn isWindowArranged{};
 snap::Preferences splitPreferences;
-struct Resize {Target target,partner;RECT before{},partnerBefore{},last{},partnerLast{};HMONITOR display{};ULONGLONG deadline{};unsigned stable{};};
-std::optional<Resize> resizing;
+// A divider drag in progress: the snapped neighbours that follow the dragged
+// window's inner edges (see snap::Linked).
+struct Follower {HWND window{};snap::Link link;RECT frame{},margin{},applied{};SIZE minimum{1,1};};
+struct Drag {HWND window{};Bounds bounds;std::vector<Follower> followers;HWINEVENTHOOK moves{};bool measured=false;};
+std::optional<Drag> drag;
 HWINEVENTHOOK resizeEvents{};
 template<class T> T Procedure(const char* name) {
     FARPROC address=GetProcAddress(GetModuleHandle(L"user32.dll"),name);
@@ -95,6 +100,13 @@ bool ReadBounds(HWND h, Bounds& b) {
         Width(frame)>0 && Height(frame)>0) b.frame=frame;
     return Width(b.work)>0 && Height(b.work)>0;
 }
+// The invisible resize border around the visible DWM frame, per side.
+RECT Margin(const Bounds& b) {
+    return {b.frame.left-b.outer.left,b.frame.top-b.outer.top,b.outer.right-b.frame.right,b.outer.bottom-b.frame.bottom};
+}
+RECT Outer(const RECT& frame,const RECT& margin) {
+    return {frame.left-margin.left,frame.top-margin.top,frame.right+margin.right,frame.bottom+margin.bottom};
+}
 bool Responsive(HWND h) {
     DWORD_PTR result{};
     return SendMessageTimeout(h,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,150,&result)!=0;
@@ -128,6 +140,17 @@ bool Minimum(HWND h, SIZE& size) {
     size={std::max(1L,info.ptMinTrackSize.x),std::max(1L,info.ptMinTrackSize.y)};
     return true;
 }
+// Waits for the next message or 2 ms. While an action runs, FastTimer holds
+// the 1 ms system timer period, so Windows' replies are seen at once instead
+// of on the default 15.6 ms tick.
+// Waits briefly for input or posted work; the 1 ms timer period of FastTimer
+// makes the short waits real.
+void Idle(DWORD ms=2){MsgWaitForMultipleObjects(0,nullptr,FALSE,ms,QS_ALLINPUT);}
+struct FastTimer {
+    FastTimer(){timeBeginPeriod(1);}
+    ~FastTimer(){timeEndPeriod(1);}
+    FastTimer(const FastTimer&)=delete;FastTimer& operator=(const FastTimer&)=delete;
+};
 void Pump() {
     MSG message;
     while (PeekMessage(&message,nullptr,0,0,PM_REMOVE)) {
@@ -167,7 +190,7 @@ bool ModifiersReleased(){
 bool InputReady(const Target& target){return !stopping&&SameTarget(target)&&GetForegroundWindow()==target.window;}
 bool WaitForRelease(const Target& target){
     ULONGLONG deadline=GetTickCount64()+1500;
-    do{Pump();if(!InputReady(target))return false;if(ModifiersReleased())return true;Sleep(10);}while(GetTickCount64()<deadline);
+    do{Pump();if(!InputReady(target))return false;if(ModifiersReleased())return true;Idle(10);}while(GetTickCount64()<deadline);
     return false;
 }
 bool OnRequestedSide(const Bounds& b,int side){
@@ -205,86 +228,125 @@ bool NativeSide(const Target& target,int side){
             bool changed=!Near(now.frame,b.frame,0)||currentArranged!=beforeArranged||currentMaximized!=beforeMaximized;
             stable=changed&&Near(now.frame,last,0)?stable+1:0;last=now.frame;
             if(stable>=3&&!currentArranged&&!currentMaximized)break;
-            Sleep(10);
+            Idle();
         }while(GetTickCount64()<deadline);
     }
     Bounds b;return SameTarget(target)&&ReadBounds(target.window,b)&&isWindowArranged(target.window)&&
         OnRequestedSide(b,side);
 }
-void BeginResize(HWND window){
-    if(mainWindow)KillTimer(mainWindow,5);
-    resizing.reset();
-    if(arranging||!mainWindow||!isWindowArranged||!isWindowArranged(window)||!Eligible(window))return;
-    Bounds target;if(!ReadBounds(window,target))return;
-    Resize candidate;if(!CaptureTarget(window,candidate.target))return;
-    candidate.before=target.frame;candidate.display=target.display;
-    struct Search{HWND source;Bounds target;Resize* candidate;bool found=false;}search{window,target,&candidate};
+// Calls visit(window, bounds) for each other snapped, resizable window on the
+// same display and work area. The snap grid and divider drags share this rule.
+template<class Visit> void SnappedPeers(HWND self,const Bounds& on,Visit visit){
+    if(!isWindowArranged)return;
+    struct Scan{HWND self;const Bounds* on;Visit* visit;}scan{self,&on,&visit};
     EnumWindows([](HWND h,LPARAM value)->BOOL{
-        auto& s=*reinterpret_cast<Search*>(value);Bounds b;
-        // Cheap geometry first; Eligible asks the window and can wait on it.
-        if(h==s.source||!isWindowArranged(h)||!ReadBounds(h,b)||b.display!=s.target.display)return TRUE;
-        if(!snap::SharedSplit(s.target.frame,b.frame,b.work)&&!snap::SharedSplit(b.frame,s.target.frame,b.work))return TRUE;
-        if(!Eligible(h))return TRUE;
-        if(!CaptureTarget(h,s.candidate->partner))return TRUE;
-        s.candidate->partnerBefore=b.frame;s.found=true;return FALSE;
-    },reinterpret_cast<LPARAM>(&search));
-    if(search.found)resizing=candidate;
+        auto& s=*reinterpret_cast<Scan*>(value);BOOL cloaked{};Bounds b;
+        if(h!=s.self&&IsWindowVisible(h)&&!IsIconic(h)&&!IsZoomed(h)&&isWindowArranged(h)&&
+           (GetWindowLongPtr(h,GWL_STYLE)&WS_THICKFRAME)&&!(GetWindowLongPtr(h,GWL_EXSTYLE)&WS_EX_TOOLWINDOW)&&
+           !(SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof(cloaked)))&&cloaked)&&
+           ReadBounds(h,b)&&b.display==s.on->display&&EqualRect(&b.work,&s.on->work))(*s.visit)(h,b);
+        return TRUE;
+    },reinterpret_cast<LPARAM>(&scan));
 }
-void FinishResize(HWND window){
-    if(resizing&&resizing->target.window==window){resizing->deadline=GetTickCount64()+1000;SetTimer(mainWindow,5,100,nullptr);}
+void EndDrag(){
+    if(drag&&drag->moves)UnhookWinEvent(drag->moves);
+    drag.reset();
 }
-void SettleResize(){
-    if(!resizing){KillTimer(mainWindow,5);return;}
-    auto& r=*resizing;Bounds a,b;
-    bool valid=!arranging&&SameTarget(r.target)&&SameTarget(r.partner)&&isWindowArranged(r.target.window)&&isWindowArranged(r.partner.window)&&
-        ReadBounds(r.target.window,a)&&ReadBounds(r.partner.window,b)&&a.display==r.display&&b.display==r.display&&EqualRect(&a.work,&b.work);
-    auto share=valid?snap::SharedSplit(a.frame,b.frame,a.work):std::nullopt;
-    if(valid&&!share)share=snap::SharedSplit(b.frame,a.frame,a.work);
-    if(share&&!Near(a.frame,r.before,2)&&!Near(b.frame,r.partnerBefore,2)){
-        r.stable=Near(a.frame,r.last,0)&&Near(b.frame,r.partnerLast,0)?r.stable+1:0;
-        r.last=a.frame;r.partnerLast=b.frame;
-        if(r.stable>=2){
-            std::wstring display=snap::DisplayIdentity(r.display);
-            if(!display.empty()&&!splitPreferences.Save(display,*share))patch::Log(L"NativeSnap",L"The display split could not be saved.");
-            resizing.reset();KillTimer(mainWindow,5);return;
-        }
+// Moves the followers to the dragged window's current edges.
+void FollowDrag(){
+    auto& d=*drag;RECT f{};
+    // Only the frame is read per step: the display cannot change while the
+    // opposite edges stay where they were.
+    if(IsZoomed(d.window)||FAILED(DwmGetWindowAttribute(d.window,DWMWA_EXTENDED_FRAME_BOUNDS,&f,sizeof(f)))){EndDrag();return;}
+    // An edge drag keeps the opposite edges in place. A title-bar drag moves
+    // all four (Windows unsnaps the window), and then nothing follows.
+    const RECT& s=d.bounds.frame;
+    if(!((f.left==s.left||f.right==s.right)&&(f.top==s.top||f.bottom==s.bottom))){EndDrag();return;}
+    // Minimum sizes cost a message to each neighbour: ask only once the
+    // drag has proved to be an edge drag.
+    if(!EqualRect(&f,&s)&&!std::exchange(d.measured,true))for(auto& follower:d.followers){
+        const RECT& m=follower.margin;
+        if(SIZE outer{};Minimum(follower.window,outer))
+            follower.minimum={std::max(1L,outer.cx-m.left-m.right),std::max(1L,outer.cy-m.top-m.bottom)};
     }
-    if(GetTickCount64()>=r.deadline){resizing.reset();KillTimer(mainWindow,5);}
+    for(auto& follower:d.followers){
+        const RECT target=snap::Follow(follower.frame,follower.link,f,follower.minimum);
+        if(EqualRect(&target,&follower.applied))continue;
+        follower.applied=target;
+        // Windows' own joint resize may already have moved a side-by-side
+        // partner: one writer per step keeps the neighbour's layout cheap.
+        RECT current{};
+        if(FAILED(DwmGetWindowAttribute(follower.window,DWMWA_EXTENDED_FRAME_BOUNDS,&current,sizeof(current)))||EqualRect(&current,&target))continue;
+        const RECT out=Outer(target,follower.margin);
+        SetWindowPos(follower.window,nullptr,out.left,out.top,Width(out),Height(out),
+            SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+    }
+}
+void CALLBACK DragMoved(HWINEVENTHOOK,DWORD,HWND h,LONG object,LONG child,DWORD,DWORD){
+    if(drag&&h==drag->window&&object==OBJID_WINDOW&&child==CHILDID_SELF)FollowDrag();
+}
+// A snapped window's edge is being dragged: find the snapped neighbours on its
+// inner lines and follow its location until the drag ends.
+void BeginDrag(HWND window){
+    EndDrag();
+    Bounds b;
+    if(arranging||!isWindowArranged||!isWindowArranged(window)||IsZoomed(window)||!ReadBounds(window,b)||
+       !snap::Classify(b.frame,b.work).side)return;
+    Drag d;d.window=window;d.bounds=b;
+    SnappedPeers(window,b,[&d](HWND h,const Bounds& n){
+        const snap::Link link=snap::Linked(d.bounds.frame,n.frame,n.work);
+        if(!link.Any())return;
+        d.followers.push_back({h,link,n.frame,Margin(n),n.frame});
+    });
+    if(d.followers.empty())return;
+    // The window's own thread only: a process-wide hook on explorer.exe
+    // would also wake for the taskbar, the desktop and every child.
+    DWORD pid{};const DWORD thread=GetWindowThreadProcessId(window,&pid);
+    d.moves=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,nullptr,DragMoved,pid,thread,WINEVENT_OUTOFCONTEXT);
+    if(d.moves)drag=std::move(d);
+}
+// The drag ended: place the followers once more, and remember a side-by-side
+// split for later snaps on this display.
+void FinishDrag(HWND window){
+    if(!drag||drag->window!=window)return;
+    FollowDrag();
+    if(!drag)return;
+    Bounds now;
+    if(ReadBounds(window,now))for(const auto& f:drag->followers){
+        const bool left=now.frame.left<f.applied.left;
+        const auto share=snap::SharedSplit(left?now.frame:f.applied,left?f.applied:now.frame,now.work);
+        if(!share)continue;
+        const std::wstring display=snap::DisplayIdentity(now.display);
+        if(!display.empty()&&!splitPreferences.Save(display,*share))patch::Log(L"NativeSnap",L"The display split could not be saved.");
+        break;
+    }
+    EndDrag();
 }
 void CALLBACK ResizeEvent(HWINEVENTHOOK,DWORD event,HWND h,LONG object,LONG child,DWORD,DWORD){
     if(object!=OBJID_WINDOW||child!=CHILDID_SELF||stopping)return;
-    if(event==EVENT_SYSTEM_MOVESIZESTART)BeginResize(h);
-    else if(event==EVENT_SYSTEM_MOVESIZEEND)FinishResize(h);
+    if(event==EVENT_SYSTEM_MOVESIZESTART)BeginDrag(h);
+    else if(event==EVENT_SYSTEM_MOVESIZEEND)FinishDrag(h);
 }
 // The snap grid as the other snapped windows on this display draw it now,
 // topmost first, so a tile fills the space beside a resized neighbour.
 snap::Grid LiveGrid(HWND moving,const Bounds& on){
-    struct Scan{HWND moving;const Bounds* on;snap::Grid grid;}scan{moving,&on,{}};
-    if(!isWindowArranged)return scan.grid;
-    EnumWindows([](HWND h,LPARAM value)->BOOL{
-        auto& s=*reinterpret_cast<Scan*>(value);BOOL cloaked{};Bounds b;
-        if(h==s.moving||!IsWindowVisible(h)||IsIconic(h)||IsZoomed(h)||!isWindowArranged(h)||
-           (SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_CLOAKED,&cloaked,sizeof(cloaked)))&&cloaked)||
-           !ReadBounds(h,b)||b.display!=s.on->display||!EqualRect(&b.work,&s.on->work))return TRUE;
-        s.grid.Observe(b.frame,b.work);
-        return TRUE;
-    },reinterpret_cast<LPARAM>(&scan));
-    return scan.grid;
+    snap::Grid grid;
+    SnappedPeers(moving,on,[&grid](HWND,const Bounds& b){grid.Observe(b.frame,b.work);});
+    return grid;
 }
-bool WaitState(HWND h, bool maximized) {
+// Waits up to half a second for the window to reach a state.
+template<class Done> bool WaitFor(HWND h,Done done) {
     ULONGLONG deadline=GetTickCount64()+500;
     do {
         Pump();
         if (!IsWindow(h)) return false;
-        if (!!IsZoomed(h)==maximized && (maximized || !isWindowArranged || !isWindowArranged(h))) return true;
-        Sleep(10);
+        if (done()) return true;
+        Idle();
     } while (GetTickCount64()<deadline);
     return false;
 }
-bool WaitRestored(HWND h) {
-    ULONGLONG deadline=GetTickCount64()+500;
-    do {Pump();if(!IsWindow(h))return false;if(!IsZoomed(h))return true;Sleep(10);} while(GetTickCount64()<deadline);
-    return false;
+bool WaitState(HWND h, bool maximized) {
+    return WaitFor(h,[&]{return !!IsZoomed(h)==maximized && (maximized || !isWindowArranged || !isWindowArranged(h));});
 }
 bool Restore(HWND h) {
     if (IsZoomed(h) || (isWindowArranged && isWindowArranged(h))) {
@@ -317,10 +379,7 @@ bool MoveFrame(HWND h, RECT wanted, Bounds& actual,bool keepArranged=false) {
     // Match the visible DWM frame, including custom title bars and invisible resize margins.
     for (int attempt=0;attempt<3;attempt++) {
         if (!ReadBounds(h,actual)) return false;
-        RECT out{wanted.left-(actual.frame.left-actual.outer.left),
-            wanted.top-(actual.frame.top-actual.outer.top),
-            wanted.right+(actual.outer.right-actual.frame.right),
-            wanted.bottom+(actual.outer.bottom-actual.frame.bottom)};
+        const RECT out=Outer(wanted,Margin(actual));
         if (!SetWindowPos(h,nullptr,out.left,out.top,Width(out),Height(out),
             SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS|SWP_NOOWNERZORDER)) return false;
         ULONGLONG deadline=GetTickCount64()+220;
@@ -328,7 +387,7 @@ bool MoveFrame(HWND h, RECT wanted, Bounds& actual,bool keepArranged=false) {
             Pump();
             if (!ReadBounds(h,actual)) return false;
             if (Near(actual.frame,wanted,2)) return true;
-            Sleep(10);
+            Idle();
         } while (GetTickCount64()<deadline);
     }
     lastError=L"The application did not accept the requested window position.";
@@ -361,7 +420,7 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
         // Win+Down does: back to where it floated before.
         if(!test&&!InputReady(target))return false;
         states.erase(h);
-        if(!ShowWindowAsync(h,SW_RESTORE)||!WaitRestored(h)){lastError=L"The application did not accept restoring.";return false;}
+        if(!ShowWindowAsync(h,SW_RESTORE)||!WaitFor(h,[h]{return !IsZoomed(h);})){lastError=L"The application did not accept restoring.";return false;}
         return true;
     }
     // Up maximizes a window that is not snapped anywhere; Down leaves it be.
@@ -378,9 +437,14 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
     } else {
         if(!test&&!NativeSide(target,targetSide))return false;
         if(!test&&!ReadBounds(h,b))return false;
-        std::uint32_t share=test?snap::DefaultShare:splitPreferences.Load(snap::DisplayIdentity(b.display));
-        RECT destination=restoreCorner?beforeMaximize:
-            snap::Tile(b.work,targetSide>0,targetRow,test?snap::Grid{}:LiveGrid(h,b),share);
+        RECT destination=beforeMaximize;
+        if(!restoreCorner){
+            // A neighbour's column wins over the remembered split, so the
+            // registry is read only when nothing on screen draws the column.
+            const snap::Grid grid=test?snap::Grid{}:LiveGrid(h,b);
+            const std::uint32_t share=test||grid.column?snap::DefaultShare:splitPreferences.Load(snap::DisplayIdentity(b.display));
+            destination=snap::Tile(b.work,targetSide>0,targetRow,grid,share);
+        }
         if (!MoveFrame(h,destination,b,!test)||(!test&&!isWindowArranged(h))) return false;
     }
     State& s=states[h];s.pid=pid;s.marker=target.marker;s.side=targetSide;s.row=targetRow;
@@ -464,30 +528,25 @@ LRESULT CALLBACK WindowProc(HWND h, UINT message, WPARAM w, LPARAM l) {
             auto binding=std::find_if(activeBindings.begin(),activeBindings.end(),[&](const Binding& b){return b.id==static_cast<int>(w);});
             if(binding==activeBindings.end())return 0;Action action=binding->action;
             if(binding->id<201&&!(activeConfig.flags&patch::TouchpadGestures))return 0;
-            Target target;if(CaptureTarget(GetForegroundWindow(),target)){requests.push_back({target,action,GetTickCount64()});PostMessageW(h,WM_APP+1,0,0);}else MessageBeep(MB_ICONWARNING);
+            Target target;if(CaptureTarget(GetForegroundWindow(),target)){requests.push_back({target,action});PostMessageW(h,WM_APP+1,0,0);}else MessageBeep(MB_ICONWARNING);
         }
         return 0;
     case WM_APP+1:
         if(!arranging&&!requests.empty()){
-            const auto& pending=requests.front();Bounds destination;
-            bool resizePending=resizing&&ReadBounds(pending.target.window,destination)&&destination.display==resizing->display;
-            if(!InputReady(pending.target)||(resizePending&&GetTickCount64()-pending.queued>1500)){
-                requests.pop_front();MessageBeep(MB_ICONWARNING);if(!requests.empty())PostMessageW(h,WM_APP+1,0,0);else KillTimer(h,6);return 0;
+            Request next=requests.front();requests.pop_front();
+            if(!InputReady(next.target))MessageBeep(MB_ICONWARNING);
+            else{
+                arranging=true;EndDrag();
+                FastTimer fast;
+                if(!Apply(next.target.window,next.action,false,&next.target))MessageBeep(MB_ICONWARNING);
+                arranging=false;
             }
-            if(resizePending){
-                if(resizing->deadline)SettleResize();
-                if(resizing){SetTimer(h,6,25,nullptr);return 0;}
-            }
-            KillTimer(h,6);
-            Request next=requests.front();requests.pop_front();arranging=true;
-            if(!Apply(next.target.window,next.action,false,&next.target))MessageBeep(MB_ICONWARNING);
-            arranging=false;if(!requests.empty())PostMessageW(h,WM_APP+1,0,0);
+            if(!requests.empty())PostMessageW(h,WM_APP+1,0,0);
         }
         return 0;
-    case WM_TIMER:if(w==5){SettleResize();return 0;}if(w==6){PostMessageW(h,WM_APP+1,0,0);return 0;}break;
     case WM_CLOSE: return 0; // Not a stop request; see patch::SnapStopMessage.
-    case WM_DESTROY: stopping=true;requests.clear();UnregisterKeys(h);PostQuitMessage(0);return 0;
-    case WM_DISPLAYCHANGE: states.clear();resizing.reset();KillTimer(h,5);return 0;
+    case WM_DESTROY: stopping=true;requests.clear();EndDrag();UnregisterKeys(h);PostQuitMessage(0);return 0;
+    case WM_DISPLAYCHANGE: states.clear();EndDrag();return 0;
     }
     return DefWindowProc(h,message,w,l);
 }
@@ -653,6 +712,7 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
         if(args[0]==L"--apply"&&args.size()==3) {
             Action action;wchar_t* end{};auto value=wcstoull(args[2].c_str(),&end,0);
             if(!ParseAction(args[1],action)||!end||*end||!value)return 2;
+            FastTimer fast;
             bool ok=Apply(reinterpret_cast<HWND>(static_cast<uintptr_t>(value)),action);
             ClearTargetMarkers();Output(ok?"{\"success\":true}\n":"{\"success\":false}\n");return ok?0:1;
         }

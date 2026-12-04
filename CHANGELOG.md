@@ -14,6 +14,8 @@
 - Selecting a file that brings a Ribbon group into the title bar (such as **Application Tools** for an .exe) no longer moves the tabs under the title bar and shifts the whole window down in a narrow window. Whether tabs sit in the title bar or under it now depends only on the window's width; when a group takes space, the tabs in the title bar narrow instead.
 - Touchpad snapping: a snap fills the space beside a snapped window whose edge you dragged, even when it is the only window on the screen, instead of leaving a gap or overlapping it. Corners keep a dragged height too.
 - Touchpad snapping: swiping up on a window that is not snapped maximizes it; swiping down on a maximized window puts it back.
+- Touchpad snapping: the bar between a top and a bottom window now resizes both, as the bar between a left and a right window does. Dragging the bar between columns moves every snapped window on it, corners included, so the grid stays straight. Moving a snapped window by its title bar still unsnaps it alone.
+- Touchpad snapping is quicker: while it waits for Windows to place a window, it checks every 1 to 2 ms instead of every 15 ms.
 
 ## 0.1.1 (15 November 2026)
 
