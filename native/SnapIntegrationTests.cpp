@@ -63,7 +63,7 @@ template<class Condition> bool WaitUntil(Condition condition,unsigned ms){
 }
 bool SnapAssistShown(){
     wchar_t name[64]{};GetClassNameW(GetForegroundWindow(),name,64);
-    return !wcscmp(name,L"MultitaskingViewFrame")||!wcscmp(name,L"ForegroundStaging");
+    return snap::SnapAssistClass(name);
 }
 bool DismissSnapAssist(){
     // Windows 10 Snap Assist offers windows for the other half after a snap.
@@ -230,6 +230,43 @@ MotionRun MeasureGesture(const char* name,WORD arrow,RECT destination){
     MotionRun run{name,finished?elapsed:2000,middle};motionRuns.push_back(run);Pump(150);SettleSnapAssist(500);return run;
 }
 std::string Rect(const RECT& r){return "["+std::to_string(r.left)+","+std::to_string(r.top)+","+std::to_string(r.right)+","+std::to_string(r.bottom)+"]";}
+// Puts `h` back to floating (Windows forgets its arranged state), then at
+// `wanted`, as an app that opens there by itself would be.
+bool Unsnapped(HWND h,RECT wanted){
+    ShowWindow(h,SW_RESTORE);Pump(150);
+    if(arranged(h)){ShowWindow(h,SW_RESTORE);Pump(150);}
+    const bool placed=Place(h,wanted);Pump(200);
+    trace.push_back("unsnapped frame="+Rect(Frame(h))+" arranged="+std::to_string(arranged(h)));
+    return placed&&!arranged(h);
+}
+bool Same(const RECT& a,const RECT& b){return Near(a.left,b.left)&&Near(a.top,b.top)&&Near(a.right,b.right)&&Near(a.bottom,b.bottom);}
+bool DividerBarShown(){
+    HWND bar=FindWindowW(snap::DividerClass,nullptr);
+    return bar&&IsWindowVisible(bar);
+}
+// Drags the top edge of `h` from its frame's top line to `to`, as a user
+// would. Returns whether the receiver's black bar showed during the drag.
+bool DragTopEdge(HWND h,long to,bool& barSeen){
+    if(!Focus(h))return false;
+    RECT start=Frame(h);const long x=(start.left+start.right)/2,from=start.top;
+    sizing=false;barSeen=false;bool delivered=false;std::atomic<bool> done=false;
+    std::thread input([&]{
+        MovePointer(x,from);Sleep(600);
+        HWND hit=WindowFromPoint(POINT{x,from});DWORD_PTR part{};
+        SendMessageTimeoutW(hit,WM_NCHITTEST,0,MAKELPARAM(x,from),SMTO_ABORTIFHUNG,150,&part);
+        trace.push_back("top edge hit="+std::to_string(reinterpret_cast<ULONG_PTR>(hit))+" part="+std::to_string(part));
+        bool down=Mouse(MOUSEEVENTF_LEFTDOWN);
+        ULONGLONG ready=GetTickCount64()+1200;while(!sizing&&GetTickCount64()<ready)Sleep(5);
+        for(int step=1;step<=20;++step){MovePointer(x,from+(to-from)*step/20);Sleep(20);if(DividerBarShown())barSeen=true;}
+        Sleep(150);if(DividerBarShown())barSeen=true;
+        bool up=Mouse(MOUSEEVENTF_LEFTUP);
+        ULONGLONG ended=GetTickCount64()+1500;while(sizing&&GetTickCount64()<ended)Sleep(5);
+        delivered=down&&up;done=true;
+    });
+    WaitUntil([&]{return done.load();},6000);input.join();Pump(400);
+    trace.push_back("top edge after="+Rect(Frame(h))+" bar="+std::to_string(barSeen)+" barAfter="+std::to_string(DividerBarShown()));
+    return delivered;
+}
 }
 int wmain(int argc,wchar_t** argv){
     // argv: output [explorerFrameA explorerFrameB [--stock]]. --stock accepts
@@ -349,6 +386,56 @@ int wmain(int argc,wchar_t** argv){
     LONG completedBoundary=releasedBoundary.load();RECT immediateCorner=Frame(windows[0]);
     check("immediate_corner_uses_completed_user_resize",immediate&&Near(immediateCorner.right,completedBoundary)&&Near(immediateCorner.bottom,work.bottom)&&Near(immediateCorner.top,work.top+(work.bottom-work.top)/2));
     check("immediate_user_resize_is_persisted",Near(snap::Tile(work,false,0,preferences.Load(display)).right,completedBoundary));
+    if(!externalFrames){
+        // Layouts that Windows did not arrange: apps that opened in place,
+        // three columns, rows, and Snap Assist after a side snap.
+        const long width=work.right-work.left,height=work.bottom-work.top,third=work.left+width/3,twoThirds=work.left+width*2/3;
+        const long middleY=work.top+height/2;
+        HWND extra=CreateWindowExW(0,c.lpszClassName,L"Native Snap Test - Third",WS_OVERLAPPEDWINDOW|WS_VISIBLE,work.left+400,work.top+200,600,400,nullptr,nullptr,c.hInstance,nullptr);
+        ShowWindow(extra,SW_SHOWNORMAL);Pump(300);
+        const long forty=work.left+width*4/10;
+        bool opened=Unsnapped(windows[0],RECT{work.left,work.top,forty,work.bottom});
+        check("right_fills_beside_window_that_opened_on_the_left",opened&&Product(windows[1],L"right")&&arranged(windows[1])&&
+            Same(Frame(windows[1]),RECT{Frame(windows[0]).right,work.top,work.right,work.bottom}));
+        // The gesture path: Snap Assist would offer the "free" left side.
+        Unsnapped(windows[1],RECT{work.left+300,work.top+120,work.left+900,work.top+520});
+        bool gestured=Focus(windows[1])&&SendGestureKeys(VK_RIGHT);
+        WaitUntil([]{return SnapAssistShown();},900);Pump(900);
+        const bool assistLeft=SnapAssistShown();
+        trace.push_back("assist beside unsnapped="+std::to_string(assistLeft)+" frame="+Rect(Frame(windows[1])));
+        check("snap_assist_closes_beside_window_that_opened_on_the_left",gestured&&!assistLeft&&Near(Frame(windows[1]).left,Frame(windows[0]).right));
+        DismissSnapAssist();
+        // Up right after a side snap: Snap Assist is open for the free side.
+        Unsnapped(windows[1],RECT{work.left+300,work.top+120,work.left+900,work.top+520});
+        Unsnapped(windows[0],RECT{work.left+200,work.top+100,work.left+800,work.top+500});
+        bool sided=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
+        const bool assistOpened=WaitUntil([]{return SnapAssistShown();},1200);
+        RECT beforeUp=Frame(windows[0]);
+        bool upSent=SendGestureKeys(VK_UP);WaitSettled(windows[0],beforeUp,FALSE,1500);Pump(300);
+        trace.push_back("up through assist opened="+std::to_string(assistOpened)+" frame="+Rect(Frame(windows[0])));
+        check("up_right_after_side_snap_selects_top_corner",sided&&upSent&&!IsZoomed(windows[0])&&
+            Near(Frame(windows[0]).left,work.left)&&Near(Frame(windows[0]).top,work.top)&&Near(Frame(windows[0]).bottom,middleY));
+        DismissSnapAssist();
+        // Three columns.
+        Unsnapped(windows[0],RECT{work.left,work.top,third,work.bottom});
+        Unsnapped(windows[1],RECT{third,work.top,twoThirds,work.bottom});
+        check("right_fills_after_two_columns",Product(extra,L"right")&&Same(Frame(extra),RECT{twoThirds,work.top,work.right,work.bottom}));
+        Unsnapped(extra,RECT{twoThirds,work.top,work.right,work.bottom});
+        check("middle_column_up_splits_in_place",Product(windows[1],L"up")&&!IsZoomed(windows[1])&&Same(Frame(windows[1]),RECT{third,work.top,twoThirds,middleY}));
+        check("middle_column_down_takes_bottom",Product(windows[1],L"down")&&Same(Frame(windows[1]),RECT{third,middleY,twoThirds,work.bottom}));
+        check("right_takes_last_of_three_columns",Product(windows[0],L"right")&&Same(Frame(windows[0]),RECT{twoThirds,work.top,work.right,work.bottom}));
+        // Rows: two windows stacked on the right, then the row line is dragged.
+        Unsnapped(extra,RECT{work.left+100,work.top+100,work.left+700,work.top+500});
+        bool stacked=Product(windows[0],L"right")&&Product(windows[0],L"up")&&Product(windows[1],L"right")&&Product(windows[1],L"down");
+        RECT top=Frame(windows[0]),bottom=Frame(windows[1]);
+        trace.push_back("stack top="+Rect(top)+" bottom="+Rect(bottom));
+        check("stacked_pair_shares_row_line",stacked&&Near(top.bottom,bottom.top)&&Near(top.left,bottom.left));
+        bool barSeen=false;const long row=bottom.top-height/8;
+        bool dragged=stacked&&DragTopEdge(windows[1],row,barSeen);
+        check("row_line_drag_shows_black_bar",dragged&&barSeen&&!DividerBarShown());
+        check("row_line_drag_moves_window_above_on_release",dragged&&Near(Frame(windows[1]).top,row)&&Near(Frame(windows[0]).bottom,Frame(windows[1]).top));
+        DestroyWindow(extra);Pump(200);
+    }
     if(externalFrames&&!stock)check("real_explorer_headers_survive_snap_and_divider_changes",HeaderVisible(windows[0])&&HeaderVisible(windows[1]));
     RECT afterLeft=Frame(windows[0]),afterRight=Frame(windows[1]);
     bool success=std::all_of(checks.begin(),checks.end(),[](auto& p){return p.second;});

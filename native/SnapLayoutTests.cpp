@@ -2,6 +2,7 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <cstdint>
 #include <vector>
 
 int wmain(int argc,wchar_t** argv){
@@ -27,27 +28,62 @@ int wmain(int argc,wchar_t** argv){
     check("zero_width_work_does_not_measure",!snap::SharedSplit(RECT{},RECT{},RECT{}));
     auto odd=snap::SharedSplit(left,right,work);
     check("odd_width_measurement_round_trips_pixels",odd&&same(snap::Tile(work,false,0,*odd),left));
-    // Live grid: one snapped window whose inner edge was dragged.
+    // The layout: tiles read from the other windows on the work area.
     RECT screen{0,0,1000,800};
-    snap::Grid wide;wide.Observe(RECT{0,0,600,800},screen);
-    check("resized_left_window_sets_column",wide.column&&*wide.column==600);
-    check("right_half_fills_beside_resized_left",same(snap::Tile(screen,true,0,wide),RECT{600,0,1000,800}));
-    check("top_right_fills_beside_resized_left",same(snap::Tile(screen,true,-1,wide),RECT{600,0,1000,400}));
-    check("same_column_keeps_resized_width",same(snap::Tile(screen,false,1,wide),RECT{0,400,600,800}));
-    check("grid_wins_over_saved_share",same(snap::Tile(screen,true,0,wide,3000),RECT{600,0,1000,800}));
-    snap::Grid empty;
-    check("empty_grid_uses_saved_share",same(snap::Tile(screen,true,0,empty,3000),snap::Tile(screen,true,0,3000)));
-    snap::Grid cells;cells.Observe(RECT{700,0,1000,300},screen);
-    check("right_top_cell_sets_column_and_row",cells.column&&*cells.column==700&&cells.row[1]&&*cells.row[1]==300&&!cells.row[0]);
-    check("bottom_right_fills_under_resized_cell",same(snap::Tile(screen,true,1,cells),RECT{700,300,1000,800}));
-    check("left_column_rows_stay_in_middle",same(snap::Tile(screen,false,-1,cells),RECT{0,0,700,400}));
-    snap::Grid first;first.Observe(RECT{0,0,550,800},screen);first.Observe(RECT{450,0,1000,800},screen);
-    check("topmost_snapped_window_wins",first.column&&*first.column==550);
-    snap::Grid floating;floating.Observe(RECT{0,200,400,500},screen);floating.Observe(RECT{100,100,600,700},screen);floating.Observe(screen,screen);
-    check("floating_and_full_windows_are_ignored",!floating.column&&!floating.row[0]&&!floating.row[1]);
-    check("classify_resized_cells",snap::Classify(RECT{0,0,640,800},screen).side==-1&&snap::Classify(RECT{0,0,640,800},screen).row==0&&
-        snap::Classify(RECT{640,0,1000,330},screen).side==1&&snap::Classify(RECT{640,0,1000,330},screen).row==-1&&
-        snap::Classify(RECT{0,330,640,800},screen).row==1&&snap::Classify(RECT{0,330,640,700},screen).side==0);
+    const int tol=snap::Tolerance(96);
+    check("tolerance_scales_with_dpi",tol==10&&snap::Tolerance(144)==15&&snap::Tolerance(0)==10);
+    auto place=[&](int side,int row,const std::vector<RECT>& tiles,std::uint32_t share=snap::DefaultShare){return snap::Place(screen,side,row,tiles,tol,share);};
+    // A window that opened on the left 40%, never snapped by Windows.
+    const std::vector<RECT> opened{RECT{0,0,400,800}};
+    check("right_fills_beside_unsnapped_left_window",same(place(1,0,opened),RECT{400,0,1000,800}));
+    check("top_right_fills_beside_unsnapped_left_window",same(place(1,-1,opened),RECT{400,0,1000,400}));
+    check("unsnapped_window_a_few_pixels_off_still_counts",same(place(1,0,{RECT{6,4,630,795}}),RECT{630,0,1000,800}));
+    check("left_takes_the_slot_of_the_left_window",same(place(-1,0,opened),RECT{0,0,400,800}));
+    check("tall_window_on_the_left_counts",snap::Docked(RECT{0,40,480,760},screen,tol)&&same(place(1,0,{RECT{0,40,480,760}}),RECT{480,0,1000,800}));
+    check("tiles_win_over_saved_share",same(place(1,0,opened,3000),RECT{400,0,1000,800}));
+    check("empty_layout_uses_saved_share",same(place(1,0,{},3000),snap::Tile(screen,true,0,3000)));
+    check("resized_left_window_sets_column",same(place(1,0,{RECT{0,0,600,800}}),RECT{600,0,1000,800}));
+    check("same_column_keeps_resized_width",same(place(-1,1,{RECT{0,0,600,800}}),RECT{0,400,600,800}));
+    // Right-hand tiles decide the column the same way.
+    check("left_fills_beside_right_window",same(place(-1,0,{RECT{700,0,1000,800}}),RECT{0,0,700,800}));
+    check("bottom_right_fills_under_resized_cell",same(place(1,1,{RECT{700,0,1000,300}}),RECT{700,300,1000,800}));
+    check("left_column_rows_stay_in_middle",same(place(-1,-1,{RECT{700,0,1000,300}}),RECT{0,0,700,400}));
+    check("topmost_tile_wins",same(place(1,0,{RECT{0,0,550,800},RECT{0,0,450,800}}),RECT{550,0,1000,800}));
+    check("corner_tiles_make_a_column",same(place(1,0,{RECT{0,0,450,400},RECT{0,400,450,800}}),RECT{450,0,1000,800}));
+    check("small_corner_window_does_not_make_a_column",same(place(1,0,{RECT{0,0,300,200}}),snap::Tile(screen,true,0)));
+    // Three columns: the free space beside the run of tiles, else the end slot.
+    const std::vector<RECT> two{RECT{0,0,333,800},RECT{333,0,666,800}};
+    check("right_fills_after_two_columns",same(place(1,0,two),RECT{666,0,1000,800}));
+    const std::vector<RECT> three{RECT{0,0,333,800},RECT{333,0,666,800},RECT{666,0,1000,800}};
+    check("right_takes_last_of_three_columns",same(place(1,0,three),RECT{666,0,1000,800}));
+    check("left_takes_first_of_three_columns",same(place(-1,0,three),RECT{0,0,333,800}));
+    check("left_fills_before_two_right_columns",same(place(-1,0,{RECT{333,0,666,800},RECT{666,0,1000,800}}),RECT{0,0,333,800}));
+    const RECT middleColumn{333,0,666,800};
+    check("middle_column_splits_in_place",same(snap::Place(screen,0,-1,{three[0],three[2]},tol,snap::DefaultShare,&middleColumn),RECT{333,0,666,400}));
+    // Three rows in the right column.
+    const std::vector<RECT> rows{RECT{500,0,1000,266},RECT{500,266,1000,533}};
+    check("down_fills_under_two_rows",same(place(1,1,rows),RECT{500,533,1000,800}));
+    check("up_takes_the_top_row",same(place(1,-1,rows),RECT{500,0,1000,266}));
+    check("down_takes_the_bottom_row",same(place(1,1,{RECT{500,0,1000,266},RECT{500,533,1000,800}}),RECT{500,533,1000,800}));
+    check("rows_of_other_column_are_ignored",same(place(-1,1,{RECT{500,0,1000,266},RECT{0,0,500,800}}),RECT{0,400,500,800}));
+    // Which windows are tiles.
+    check("docked_shapes",snap::Docked(RECT{0,0,400,800},screen,tol)&&snap::Docked(RECT{600,400,1000,800},screen,tol)&&
+        snap::Docked(RECT{0,0,1000,300},screen,tol)&&!snap::Docked(RECT{300,0,700,800},screen,tol));
+    check("floating_shapes_are_not_docked",!snap::Docked(RECT{100,100,600,700},screen,tol)&&!snap::Docked(RECT{0,200,400,600},screen,tol)&&
+        !snap::Docked(screen,screen,tol)&&!snap::Docked(RECT{0,0,90,800},screen,tol));
+    const auto found=snap::Tiles({RECT{0,0,333,800},RECT{333,100,666,700},RECT{333,0,666,800},RECT{666,0,1000,800},RECT{100,100,500,500}},{},screen,tol);
+    check("tiles_include_docked_and_fitted_windows",found==std::vector<std::size_t>({0,2,3}));
+    const auto middle=snap::Tiles({RECT{0,0,500,300},RECT{0,300,500,550},RECT{0,550,500,800}},{},screen,tol);
+    check("middle_row_between_tiles_is_a_tile",middle.size()==3);
+    check("arranged_window_is_a_tile",snap::Tiles({RECT{100,100,600,700}},{true},screen,tol).size()==1);
+    // Where a window sits.
+    auto fit=[&](const RECT& f,const std::vector<RECT>& tiles){return snap::Locate(f,screen,tiles,tol);};
+    auto is=[](snap::Fit f,int side,int row,bool cell){return f.side==side&&f.row==row&&f.cell==cell;};
+    check("locate_half_and_cells",is(fit(RECT{0,0,640,800},{}),-1,0,true)&&is(fit(RECT{640,0,1000,330},{}),1,-1,true)&&is(fit(RECT{0,330,640,800},{}),-1,1,true));
+    check("locate_floating",is(fit(RECT{100,100,600,700},{}),0,0,false)&&is(fit(RECT{0,330,640,700},{}),0,0,false)&&is(fit(screen,{}),0,0,false));
+    check("locate_middle_row",is(fit(RECT{0,300,500,550},{RECT{0,0,500,300},RECT{0,550,500,800}}),-1,2,true));
+    check("locate_middle_column",is(fit(middleColumn,{three[0],three[2]}),0,0,true)&&is(fit(RECT{333,0,666,400},{three[0],three[2]}),0,-1,true));
+    check("locate_lone_middle_window_is_floating",is(fit(middleColumn,{}),0,0,false));
     // Divider drags.
     const SIZE minSize{100,100};
     RECT leftHalf{0,0,600,800},topRight{600,0,1000,400},bottomRight{600,400,1000,800};
@@ -64,6 +100,11 @@ int wmain(int argc,wchar_t** argv){
     RECT topLeft{0,0,600,400},bottomLeft{0,400,600,800};
     auto grid=snap::Linked(topLeft,bottomLeft,screen);
     check("column_bar_keeps_column_straight",grid.edge[2]==&RECT::right&&grid.edge[1]==&RECT::bottom);
+    snap::Bars rowBars;snap::AddBars(rowBars,RECT{600,400,1000,800},topRight,snap::Linked(bottomRight,topRight,screen),8);
+    check("row_drag_bar_sits_above_dragged_top",same(rowBars.line[1],RECT{600,392,1000,400})&&IsRectEmpty(&rowBars.line[0]));
+    snap::Bars columnBars;snap::AddBars(columnBars,RECT{0,0,700,800},topRight,snap::Linked(leftHalf,topRight,screen),8);
+    snap::AddBars(columnBars,RECT{0,0,700,800},bottomRight,snap::Linked(leftHalf,bottomRight,screen),8);
+    check("column_drag_bar_spans_both_corners",same(columnBars.line[0],RECT{700,0,708,800})&&IsRectEmpty(&columnBars.line[1]));
     check("work_area_edges_never_link",!snap::Linked(RECT{0,0,1000,800},leftHalf,screen).Any());
     check("unrelated_window_does_not_follow",!snap::Linked(leftHalf,RECT{650,100,950,700},screen).Any());
     check("minimum_size_stops_follower",same(snap::Follow(RECT{600,0,1000,800},pair,RECT{0,0,950,800},SIZE{200,100}),RECT{800,0,1000,800}));

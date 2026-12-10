@@ -18,30 +18,120 @@ RECT Tile(const RECT& work,bool right,int row,std::uint32_t leftShare){
     if(row<0)result.bottom=middle;else if(row>0)result.top=middle;
     return result;
 }
-Cell Classify(const RECT& frame,const RECT& work,int tolerance){
-    Cell cell;
-    if(frame.right<=frame.left||frame.bottom<=frame.top)return cell;
-    const bool atLeft=std::abs(frame.left-work.left)<=tolerance,atRight=std::abs(frame.right-work.right)<=tolerance;
-    if(atLeft&&!atRight&&frame.right>work.left+tolerance)cell.side=-1;
-    else if(atRight&&!atLeft&&frame.left<work.right-tolerance)cell.side=1;
-    else return cell;
-    const bool atTop=std::abs(frame.top-work.top)<=tolerance,atBottom=std::abs(frame.bottom-work.bottom)<=tolerance;
-    if(atTop&&atBottom)return cell;
-    if(atTop&&frame.bottom>work.top+tolerance)cell.row=-1;
-    else if(atBottom&&frame.top<work.bottom-tolerance)cell.row=1;
-    else cell.side=0; // Touches one side edge only: a floating window.
-    return cell;
+namespace {
+bool Close(LONG a,LONG b,int tolerance){return std::abs(static_cast<long long>(a)-b)<=tolerance;}
+LONG Overlap(LONG a0,LONG a1,LONG b0,LONG b1){return std::max<LONG>(0,std::min(a1,b1)-std::max(a0,b0));}
+LONG Width(const RECT& r){return r.right-r.left;}
+LONG Height(const RECT& r){return r.bottom-r.top;}
+// One axis of a tile: where it starts and ends.
+struct Span {LONG start,end;};
+// The boundary of a slot at one end of [low, high]: the inner edge of the
+// span already in that slot, otherwise the end of the spans that run edge to
+// edge from the other end, so the slot fills the free space beside them.
+// Spans come topmost first; the first match wins.
+std::optional<LONG> Boundary(LONG low,LONG high,bool atHigh,const std::vector<Span>& spans,LONG minimum,int tolerance){
+    for(const auto& s:spans){
+        if(atHigh&&Close(s.end,high,tolerance)&&s.start>low+minimum&&high-s.start>=minimum)return s.start;
+        if(!atHigh&&Close(s.start,low,tolerance)&&s.end<high-minimum&&s.end-low>=minimum)return s.end;
+    }
+    const LONG start=atHigh?low:high;LONG edge=start;
+    for(std::size_t step=0;step<spans.size();++step){
+        const auto next=std::find_if(spans.begin(),spans.end(),[&](const Span& s){
+            return atHigh?Close(s.start,edge,tolerance)&&s.end>edge&&s.end<high-minimum
+                         :Close(s.end,edge,tolerance)&&s.start<edge&&s.start>low+minimum;});
+        if(next==spans.end())break;
+        edge=atHigh?next->end:next->start;
+    }
+    if(edge!=start)return edge;
+    return std::nullopt;
 }
-void Grid::Observe(const RECT& frame,const RECT& work){
-    const Cell cell=Classify(frame,work);
-    if(!cell.side)return;
-    if(!column)column=cell.side<0?frame.right:frame.left;
-    auto& boundary=row[cell.side<0?0:1];
-    if(cell.row&&!boundary)boundary=cell.row<0?frame.bottom:frame.top;
+// A window sits in the layout when, on each axis, it touches an edge of the
+// work area (the far edge may stay free: a half with nothing beside it yet),
+// or meets tiles on both sides (the middle of three columns or rows).
+bool Fits(const RECT& f,const RECT& work,const std::vector<RECT>& tiles,int tolerance){
+    const bool l=Close(f.left,work.left,tolerance),r=Close(f.right,work.right,tolerance),
+               t=Close(f.top,work.top,tolerance),b=Close(f.bottom,work.bottom,tolerance);
+    return (l||r||(Meets(f,0,tiles,tolerance)&&Meets(f,2,tiles,tolerance)))&&
+           (t||b||(Meets(f,1,tiles,tolerance)&&Meets(f,3,tiles,tolerance)));
+}
+bool Sizable(const RECT& frame,const RECT& work){return Width(frame)*8>=Width(work)&&Height(frame)*8>=Height(work);}
+}
+bool Meets(const RECT& frame,int edge,const std::vector<RECT>& tiles,int tolerance){
+    return std::any_of(tiles.begin(),tiles.end(),[&](const RECT& t){
+        switch(edge){
+        case 0:return Close(t.right,frame.left,tolerance)&&Overlap(t.top,t.bottom,frame.top,frame.bottom)>0;
+        case 1:return Close(t.bottom,frame.top,tolerance)&&Overlap(t.left,t.right,frame.left,frame.right)>0;
+        case 2:return Close(t.left,frame.right,tolerance)&&Overlap(t.top,t.bottom,frame.top,frame.bottom)>0;
+        default:return Close(t.top,frame.bottom,tolerance)&&Overlap(t.left,t.right,frame.left,frame.right)>0;
+        }
+    });
+}
+int Tolerance(unsigned dpi){return static_cast<int>((10LL*(dpi?dpi:96)+48)/96);}
+bool Docked(const RECT& frame,const RECT& work,int tolerance){
+    if(Width(work)<=0||Height(work)<=0||!Sizable(frame,work))return false;
+    if(frame.left<work.left-tolerance||frame.top<work.top-tolerance||frame.right>work.right+tolerance||frame.bottom>work.bottom+tolerance)return false;
+    const bool l=Close(frame.left,work.left,tolerance),r=Close(frame.right,work.right,tolerance),
+               t=Close(frame.top,work.top,tolerance),b=Close(frame.bottom,work.bottom,tolerance);
+    if(l&&r&&t&&b)return false; // The whole work area: sized like a maximized window.
+    // On a side and at the top or bottom, or on a side and nearly as tall as
+    // the work area (an app that sizes itself to "about half" the screen).
+    return (l||r)&&(t||b||Height(frame)*4>=Height(work)*3);
+}
+std::vector<std::size_t> Tiles(const std::vector<RECT>& frames,const std::vector<bool>& arranged,const RECT& work,int tolerance){
+    std::vector<bool> tile(frames.size());
+    for(std::size_t i=0;i<frames.size();++i)tile[i]=(i<arranged.size()&&arranged[i])||Docked(frames[i],work,tolerance);
+    // A window between tiles joins them once it fits among them. Each pass
+    // can add the next window inward.
+    for(bool added=true;added;){
+        added=false;
+        std::vector<RECT> known;
+        for(std::size_t i=0;i<frames.size();++i)if(tile[i])known.push_back(frames[i]);
+        for(std::size_t i=0;i<frames.size();++i){
+            if(tile[i]||!Sizable(frames[i],work)||!Fits(frames[i],work,known,tolerance))continue;
+            tile[i]=added=true;
+        }
+    }
+    std::vector<std::size_t> result;
+    for(std::size_t i=0;i<frames.size();++i)if(tile[i])result.push_back(i);
+    return result;
+}
+Fit Locate(const RECT& frame,const RECT& work,const std::vector<RECT>& tiles,int tolerance){
+    Fit fit;
+    if(Width(frame)<=0||Height(frame)<=0)return fit;
+    const bool l=Close(frame.left,work.left,tolerance),r=Close(frame.right,work.right,tolerance),
+               t=Close(frame.top,work.top,tolerance),b=Close(frame.bottom,work.bottom,tolerance);
+    if((l&&r)||!Fits(frame,work,tiles,tolerance))return fit; // Full width: neither column.
+    return {l?-1:r?1:0,t&&b?0:t?-1:b?1:2,true};
+}
+std::optional<LONG> Column(const RECT& work,bool right,const std::vector<RECT>& tiles,int tolerance){
+    // Columns come from tiles at least a third of the work area's height: a
+    // quarter counts, a small window pushed into a corner does not.
+    std::vector<Span> spans;
+    for(const auto& t:tiles)if(Height(t)*3>=Height(work))spans.push_back({t.left,t.right});
+    return Boundary(work.left,work.right,right,spans,Width(work)/8,tolerance);
+}
+RECT Place(const RECT& work,int side,int row,const std::vector<RECT>& tiles,int tolerance,std::uint32_t leftShare,const RECT* column){
+    RECT result=Tile(work,side>0,row,leftShare);
+    if(column){result.left=column->left;result.right=column->right;}
+    else if(const auto boundary=Column(work,side>0,tiles,tolerance)){
+        if(side>0)result.left=*boundary;else result.right=*boundary;
+    }
+    if(!row)return result;
+    // Rows come from the tiles in this column: at least half of the narrower
+    // of the two widths is shared.
+    std::vector<Span> spans;
+    for(const auto& t:tiles){
+        const LONG shared=Overlap(t.left,t.right,result.left,result.right);
+        if(shared>0&&shared*2>=std::min(Width(t),Width(result)))spans.push_back({t.top,t.bottom});
+    }
+    if(const auto boundary=Boundary(work.top,work.bottom,row>0,spans,Height(work)/8,tolerance)){
+        if(row>0)result.top=*boundary;else result.bottom=*boundary;
+    }
+    return result;
 }
 Link Linked(const RECT& dragged,const RECT& other,const RECT& work,int tolerance){
     Link link;
-    auto touch=[&](LONG a,LONG b){return std::abs(a-b)<=tolerance;};
+    auto touch=[&](LONG a,LONG b){return Close(a,b,tolerance);};
     // Column lines: the dragged frame's left/right edge when it is inside the work area.
     for(const auto source:{&RECT::left,&RECT::right}){
         const LONG x=dragged.*source;
@@ -65,16 +155,18 @@ RECT Follow(const RECT& other,const Link& link,const RECT& dragged,SIZE minimum)
     if(link.edge[3])r.bottom=std::max(dragged.*link.edge[3],r.top+minimum.cy);
     return r;
 }
-RECT Tile(const RECT& work,bool right,int row,const Grid& grid,std::uint32_t leftShare){
-    RECT result=Tile(work,right,row,leftShare);
-    if(grid.column&&*grid.column>work.left&&*grid.column<work.right){
-        if(right)result.left=*grid.column;else result.right=*grid.column;
+void AddBars(Bars& bars,const RECT& dragged,const RECT& other,const Link& link,LONG thickness){
+    for(int edge=0;edge<4;++edge){
+        if(!link.edge[edge])continue;
+        const LONG at=dragged.*link.edge[edge];
+        const bool column=edge==0||edge==2,after=edge<2;
+        RECT r=column?RECT{after?at:at-thickness,std::max(dragged.top,other.top),after?at+thickness:at,std::min(dragged.bottom,other.bottom)}
+                     :RECT{std::max(dragged.left,other.left),after?at:at-thickness,std::min(dragged.right,other.right),after?at+thickness:at};
+        if(r.right<=r.left||r.bottom<=r.top)continue;
+        RECT& line=bars.line[column?0:1];
+        if(line.right>line.left)line={std::min(line.left,r.left),std::min(line.top,r.top),std::max(line.right,r.right),std::max(line.bottom,r.bottom)};
+        else line=r;
     }
-    const auto& boundary=grid.row[right?1:0];
-    if(row&&boundary&&*boundary>work.top&&*boundary<work.bottom){
-        if(row<0)result.bottom=*boundary;else result.top=*boundary;
-    }
-    return result;
 }
 std::optional<std::uint32_t> SharedSplit(const RECT& left,const RECT& right,const RECT& work){
     const auto width=static_cast<std::int64_t>(work.right)-work.left;

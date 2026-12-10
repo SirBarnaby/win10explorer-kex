@@ -16,6 +16,10 @@
 - Touchpad snapping: swiping up on a window that is not snapped maximizes it; swiping down on a maximized window puts it back.
 - Touchpad snapping: the bar between a top and a bottom window now resizes both, as the bar between a left and a right window does. Dragging the bar between columns moves every snapped window on it, corners included, so the grid stays straight. Moving a snapped window by its title bar still unsnaps it alone.
 - Touchpad snapping is quicker: while it waits for Windows to place a window, it checks every 1 to 2 ms instead of every 15 ms.
+- Touchpad snapping: windows Windows did not snap count as part of the layout when they sit on a side of the screen. An app that opens on the left half (or a little less) no longer leaves an empty strip when you snap another window right; the new window goes right up against it, and Windows' window picker no longer opens for a half that is already filled.
+- Touchpad snapping: three columns or three rows. Snapping right next to two columns fills the third, Up and Down split a window in the middle column in place, and when every slot is taken a snap takes the slot on that side.
+- Touchpad snapping: Up or Down right after a side snap works the first time. Windows' window picker used to take the swipe; now the swipe closes it and moves the window that was just snapped.
+- Touchpad snapping: dragging the bar between a top and a bottom window shows a black bar at the new edge, as Windows does between a left and a right window, and the other window follows when you let go.
 
 ## 0.1.1 (15 November 2026)
 

@@ -104,14 +104,17 @@ The recording uses Ctrl+Alt+Win+Arrow, the shortcut the swipes are bound to.
 | Three-finger swipe | Result |
 |---|---|
 | Left / Right | Snap to that side of the screen |
-| Up / Down on a snapped window | Top or bottom corner of that side |
+| Up / Down on a snapped window | Top or bottom of its column |
 | Up again at a top corner | Maximize; Down returns to the corner |
 | Up on a floating window | Maximize; Down puts it back where it was |
 | Down on a floating window | Nothing changes |
 
 - Swipes never minimize or centre a window.
-- A snap fills the space the other snapped windows leave. Snap a window left, drag its right edge, and the next window snapped right or into a right corner takes exactly the rest of the screen.
-- Drag the bar between snapped windows and the windows beside it follow, in both directions: the bar between a left and a right window moves every snapped window on that line, and the bar between a top and a bottom window resizes both windows of that column. A window stops at its own minimum size.
+- A snap fills the space the other windows leave. Snap a window left, drag its right edge, and the next window snapped right or into a right corner takes exactly the rest of the screen.
+- Windows that sit on a side of the screen count too, snapped or not: an app that opens on the left half (or a little less) gets its neighbour snapped right up against it, with no strip left in the middle, and Windows' window picker no longer opens for that half.
+- Three columns or three rows work as one layout. Snapping right next to two columns fills the third; Up and Down on a window in the middle column split that column; when every slot is taken, a snap takes the slot on that side.
+- A swipe right after a side snap reaches the snapped window even while Windows' window picker is open, so Left then Up lands in the corner the first time.
+- Drag the bar between windows in the layout and the windows beside it follow when you let go, in both directions: the bar between a left and a right window moves every window on that line, and the bar between a top and a bottom window resizes both windows of that column. While you drag, a black bar marks the new edge, as Windows does between two snapped windows. A window stops at its own minimum size.
 - After you drag the bar between a left and a right window, later snaps on that display reuse the split.
 - It needs a Precision Touchpad. Without one, **Optional keyboard shortcuts** in Options makes Ctrl+Alt+Win+Arrow do the same; Win+Arrow keeps its Windows behaviour.
 - **Restore previous gestures** in Options puts back the three-finger gestures you had before.

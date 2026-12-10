@@ -4,28 +4,45 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
+#include <cstddef>
+#include <cwchar>
 
 namespace snap {
 inline constexpr std::uint32_t DefaultShare=5000;
 RECT Tile(const RECT& work,bool right,int row,std::uint32_t leftShare=DefaultShare);
 std::optional<std::uint32_t> SharedSplit(const RECT& left,const RECT& right,const RECT& work);
-// Where a visible frame sits on a work area: side -1/1 for the left/right
-// column (0 when it touches neither edge alone), row -1/1 for a top/bottom
-// cell and 0 for the full height. Sizes need not be halves or quarters, so a
-// snapped window keeps its cell after its inner edge was dragged.
-struct Cell {int side{},row{};};
-Cell Classify(const RECT& frame,const RECT& work,int tolerance=3);
-// The live snap grid of one work area, read from the windows already snapped
-// there. A boundary stays empty until a snapped window defines it.
-struct Grid {
-    std::optional<LONG> column;   // Shared edge of the left and right columns.
-    std::optional<LONG> row[2];   // Top/bottom edge in the left [0] and right [1] column.
-    // Adds one snapped frame. Earlier observations win, so callers go from
-    // the top of the z-order down.
-    void Observe(const RECT& frame,const RECT& work);
-};
-// Divider drags. While the user drags an edge of a snapped frame, the snapped
-// neighbours that share one of its inner edges follow it. A column line (the
+// The layout around a window, read from the other windows on its work area.
+// A tile is a window that sits in the layout, whether Windows arranged it or
+// it was opened or moved there: an app that starts on the left half counts
+// as much as one Windows snapped there. `tolerance` absorbs the few pixels an
+// app's own placement can be off (see Tolerance).
+int Tolerance(unsigned dpi);
+// The tile shape alone: inside the work area, flush with a side and with the
+// top or bottom (a half or a cell) or at least three quarters as tall, neither
+// tiny nor the whole work area.
+bool Docked(const RECT& frame,const RECT& work,int tolerance);
+// Which candidates are tiles, topmost first: arranged ones, docked ones, and
+// ones that fit between them (the middle of three columns or rows).
+std::vector<std::size_t> Tiles(const std::vector<RECT>& frames,const std::vector<bool>& arranged,const RECT& work,int tolerance);
+// Where a window sits among the tiles. side: -1/1 flush with the left/right
+// edge, 0 neither (a middle column). row: -1 top, 0 full height, 1 bottom,
+// 2 neither (a middle row). cell: false for a floating window.
+struct Fit {int side{},row{};bool cell{};};
+Fit Locate(const RECT& frame,const RECT& work,const std::vector<RECT>& tiles,int tolerance);
+// The column boundary for a full-height snap to the left or right: the slot
+// of the tile already on that side, otherwise the end of the tiles that run
+// edge to edge from the other side (filling the free space next to them).
+// Empty when no tile decides it.
+std::optional<LONG> Column(const RECT& work,bool right,const std::vector<RECT>& tiles,int tolerance);
+// The frame for a snap. side -1/1 snaps to that side (its column from
+// Column, else the saved share); side 0 keeps `column`'s left and right (a
+// middle column). row -1/1 takes the top/bottom slot of that column by the
+// same rule, falling back to the middle.
+RECT Place(const RECT& work,int side,int row,const std::vector<RECT>& tiles,int tolerance,
+           std::uint32_t leftShare=DefaultShare,const RECT* column=nullptr);
+// Divider drags. While the user drags an edge of a tile, the tiles that share
+// one of its inner edges follow it when the button is released. A column line (the
 // vertical bar) moves every frame on it, in both columns; a row line (the
 // bar between a top and a bottom window) moves the frames of that column only.
 // For each edge of the neighbour (left, top, right, bottom) the link names
@@ -38,9 +55,20 @@ Link Linked(const RECT& dragged,const RECT& other,const RECT& work,int tolerance
 // The neighbour's frame for the dragged frame's current position. Linked edges
 // stop where the neighbour would get smaller than `minimum` (visible frame).
 RECT Follow(const RECT& other,const Link& link,const RECT& dragged,SIZE minimum);
-// A tile that fills the space the grid leaves; missing boundaries fall back
-// to the saved share and the middle of the work area.
-RECT Tile(const RECT& work,bool right,int row,const Grid& grid,std::uint32_t leftShare=DefaultShare);
+// The black bars that mark the dragged frame's linked edges while the drag
+// runs, on the neighbour's side of each edge: [0] the column line, [1] the
+// row line. An empty RECT is a bar not shown.
+struct Bars {RECT line[2]{};};
+void AddBars(Bars& bars,const RECT& dragged,const RECT& other,const Link& link,LONG thickness);
+// Does a tile's opposite edge meet this edge of the frame? edge: 0 left,
+// 1 top, 2 right, 3 bottom.
+bool Meets(const RECT& frame,int edge,const std::vector<RECT>& tiles,int tolerance);
+// The window class of the black bar NativeSnap shows on a dragged edge.
+inline constexpr wchar_t DividerClass[]=L"Win10NativePatch.NativeSnap.Divider.v1";
+// Windows 10 Snap Assist: the window picker that opens beside a side snap.
+inline bool SnapAssistClass(const wchar_t* name){
+    return name&&(!wcscmp(name,L"MultitaskingViewFrame")||!wcscmp(name,L"ForegroundStaging"));
+}
 std::wstring DisplayIdentity(HMONITOR monitor);
 class Preferences {
 public:
