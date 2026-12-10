@@ -347,13 +347,18 @@ LRESULT CALLBACK DividerProc(HWND h,UINT message,WPARAM w,LPARAM l){
         RECT reach=screen;InflateRect(&reach,length,length);
         if(!PtInRect(&reach,grip)){EndPaint(h,&paint);return 0;}
         const LONG along=column?std::clamp(grip.y-screen.top,length/2,Height(screen)-length/2):std::clamp(grip.x-screen.left,length/2,Width(screen)-length/2);
-        const LONG middle=(column?Width(r):Height(r))/2;
-        HBRUSH light=CreateSolidBrush(RGB(255,255,255));
-        for(const LONG offset:{middle-gap/2-1,middle+gap-gap/2}){
-            const RECT stroke=column?RECT{offset,along-length/2,offset+1,along+length/2}:RECT{along-length/2,offset,along+length/2,offset+1};
-            FillRect(dc,&stroke,light);
+        // Windows' strokes sit 6 and 9 px into its 16 px bar. Across a column
+        // it draws them with ClearType fringes (lab pixels: 0,0,102 | 182,255,182
+        // | 102,0,0); a row's strokes run along the subpixels, so plain white.
+        const LONG first=(column?Width(r):Height(r))/2-(gap+1)/2;
+        for(const LONG offset:{first,first+gap}){
+            if(column)for(const auto& [dx,colour]:{std::pair{-1,RGB(0,0,102)},std::pair{0,RGB(182,255,182)},std::pair{1,RGB(102,0,0)}}){
+                HBRUSH brush=CreateSolidBrush(colour);const RECT stroke{offset+dx,along-length/2,offset+dx+1,along+length/2};
+                FillRect(dc,&stroke,brush);DeleteObject(brush);
+            }
+            else{const RECT stroke{along-length/2,offset,along+length/2,offset+1};FillRect(dc,&stroke,static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));}
         }
-        DeleteObject(light);EndPaint(h,&paint);return 0;
+        EndPaint(h,&paint);return 0;
     }
     return DefWindowProc(h,message,w,l);
 }
@@ -400,7 +405,8 @@ bool NativePair(bool arranged,const Bounds& b,const Tile& t,const snap::Link& li
         snap::Locate(b.frame,b.work,{},tolerance).row==0&&snap::Locate(t.bounds.frame,b.work,{},tolerance).row==0;
 }
 struct Follower {HWND window{};snap::Link link;RECT frame{},margin{},placed{};SIZE minimum{};bool native{};};
-struct Drag {HWND window{};Bounds bounds;std::vector<Follower> followers;HWINEVENTHOOK moves{};LONG thickness{};RECT last{},margin{};
+// held: the frame last sent to hold the dragged window at a neighbour's minimum.
+struct Drag {HWND window{};Bounds bounds;std::vector<Follower> followers;HWINEVENTHOOK moves{};LONG thickness{};RECT last{},margin{},held{};
     unsigned edges{};bool sizing{},released{};ULONGLONG stillSince{},releasedAt{};};
 std::optional<Drag> drag;
 HWINEVENTHOOK resizeEvents{};
@@ -429,13 +435,21 @@ bool ReadDrag(Drag& d){
     default:return true;
     }
 }
+// The dragged frame where the neighbours let it go: like Windows' own divider,
+// a shared edge stops where a neighbour reaches its minimum size.
+RECT Held(const Drag& d){
+    RECT r=d.last;
+    for(const auto& f:d.followers)if(!f.native)r=snap::Limit(d.bounds.frame,r,f.frame,f.link,f.minimum);
+    return r;
+}
 // The bars, the darkened gap and the grip at the dragged window's edges now.
 void DrawDrag(const Drag& d){
     snap::Bars shown;
     unsigned edges=d.edges;
     for(LONG RECT::* const member:{&RECT::left,&RECT::top,&RECT::right,&RECT::bottom})
         if(d.last.*member!=d.bounds.frame.*member)edges|=snap::EdgeBit(member);
-    for(const auto& follower:d.followers)if(!follower.native)snap::AddBars(shown,d.last,follower.frame,follower.link,d.thickness,edges);
+    const RECT at=Held(d);
+    for(const auto& follower:d.followers)if(!follower.native)snap::AddBars(shown,at,follower.frame,follower.link,d.thickness,edges);
     GetCursorPos(&grip);
     for(int index:{0,1}){
         Place(bars[index],shown.line[index]);Place(gaps[index],shown.gap[index]);
@@ -443,31 +457,32 @@ void DrawDrag(const Drag& d){
         if(bars[index].window&&!IsRectEmpty(&shown.line[index]))InvalidateRect(bars[index].window,nullptr,FALSE);
     }
 }
-// Puts a neighbour against the dragged frame's new edge. The minimum size
-// costs a message to the neighbour, so it is asked once, for a neighbour
-// that moves. Windows' own joint resize may already have placed a native
-// partner, and a target already sent is not sent again.
+// Puts a neighbour against the dragged frame's new edge. Windows' own joint
+// resize may already have placed a native partner, and a target already sent
+// is not sent again.
 void PlaceFollower(Follower& f,const RECT& dragged){
-    RECT target=snap::Follow(f.frame,f.link,dragged,f.minimum.cx?f.minimum:SIZE{1,1}),current{};
+    const RECT target=snap::Follow(f.frame,f.link,dragged,f.minimum);
     if(EqualRect(&target,&f.placed)&&!EqualRect(&f.placed,&f.frame))return;
-    if(SUCCEEDED(DwmGetWindowAttribute(f.window,DWMWA_EXTENDED_FRAME_BOUNDS,&current,sizeof(current)))&&EqualRect(&current,&target)){f.placed=target;return;}
-    if(!f.minimum.cx){
-        f.minimum={1,1};
-        if(SIZE outer{};Minimum(f.window,outer))f.minimum={std::max(1L,outer.cx-f.margin.left-f.margin.right),std::max(1L,outer.cy-f.margin.top-f.margin.bottom)};
-        target=snap::Follow(f.frame,f.link,dragged,f.minimum);
-    }
+    if(RECT current{};SUCCEEDED(DwmGetWindowAttribute(f.window,DWMWA_EXTENDED_FRAME_BOUNDS,&current,sizeof(current)))&&EqualRect(&current,&target)){f.placed=target;return;}
     const RECT out=Outer(target,f.margin);
     SetWindowPos(f.window,nullptr,out.left,out.top,Width(out),Height(out),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
     f.placed=target;
 }
+// After the release: the neighbours follow each step of a window still
+// catching up, and a window dragged past a neighbour's minimum goes back to
+// where the neighbour stopped, so the two always meet.
+void Catch(Drag& d,bool natives){
+    const RECT at=Held(d);
+    for(auto& follower:d.followers)if(natives||!follower.native)PlaceFollower(follower,at);
+    if(EqualRect(&at,&d.last)||EqualRect(&at,&d.held))return;
+    const RECT out=Outer(at,d.margin);
+    SetWindowPos(d.window,nullptr,out.left,out.top,Width(out),Height(out),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+    d.held=at;
+}
 void TrackDrag(Drag& d){
     if(!ReadDrag(d)){EndDrag();return;}
-    if(d.released){
-        // Catching up after the release: the neighbours follow each step.
-        for(auto& follower:d.followers)if(!follower.native)PlaceFollower(follower,d.last);
-        return;
-    }
-    DrawDrag(d);
+    if(d.released)Catch(d,false);
+    else DrawDrag(d);
 }
 void CALLBACK DragMoved(HWINEVENTHOOK,DWORD,HWND h,LONG object,LONG child,DWORD,DWORD){
     if(drag&&h==drag->window&&object==OBJID_WINDOW&&child==CHILDID_SELF)TrackDrag(*drag);
@@ -490,7 +505,12 @@ void BeginDrag(HWND window){
         const snap::Link link=snap::Linked(b.frame,t.bounds.frame,b.work,tolerance);
         if(!link.Any())continue;
         const bool native=NativePair(arranged,b,t,link,tolerance);
-        d.followers.push_back({t.window,link,t.bounds.frame,Margin(t.bounds),t.bounds.frame,{},native});
+        const RECT margin=Margin(t.bounds);
+        // The bar stops at the neighbour's minimum size, so it is asked at the
+        // press (one message; Windows keeps native partners apart itself).
+        SIZE minimum{1,1};
+        if(SIZE outer{};!native&&Minimum(t.window,outer))minimum={std::max(1L,outer.cx-margin.left-margin.right),std::max(1L,outer.cy-margin.top-margin.bottom)};
+        d.followers.push_back({t.window,link,t.bounds.frame,margin,t.bounds.frame,minimum,native});
     }
     if(d.followers.empty())return;
     // Bars need every step of the drag; Windows draws its own for native
@@ -536,7 +556,7 @@ void FinishDrag(HWND window){
     if(!drag||drag->window!=window)return;
     HideBars();
     if(!ReadDrag(*drag)||!drag->sizing){EndDrag();return;}
-    for(auto& follower:drag->followers)PlaceFollower(follower,drag->last);
+    Catch(*drag,true);
     ShowDims(*drag);
     if(!drag->moves){SaveSplit(*drag);EndDrag();return;}
     drag->released=true;drag->releasedAt=drag->stillSince=GetTickCount64();
@@ -547,7 +567,7 @@ void FinishDrag(HWND window){
 void SettleTick(){
     if(!drag||!drag->released){if(mainWindow)KillTimer(mainWindow,kSettleTimer);return;}
     const ULONGLONG now=GetTickCount64();
-    if(ReadDrag(*drag))for(auto& follower:drag->followers)if(!follower.native)PlaceFollower(follower,drag->last);
+    if(ReadDrag(*drag))Catch(*drag,false);
     if(now-drag->stillSince>=200||now-drag->releasedAt>=3000){SaveSplit(*drag);EndDrag();}
 }
 // The dim: 40% grey for 120 ms, then gone over 100 ms.
@@ -559,20 +579,27 @@ void DimTick(){
 }
 // Windows' hover strip: when the pointer rests on a shared edge that Windows
 // does not draw itself (it shows the resize cursor there), a translucent dark
-// strip marks the edge after 150 ms. Checked every 50 ms; the layout is read
-// only while the resize cursor shows.
-struct Hover {POINT at{};ULONGLONG since{};RECT strip{};};
+// strip marks the edge after 150 ms. Checked every 50 ms; the layout costs a
+// message to each window, so it is read only once the resize cursor has
+// rested for 100 ms with no button down (not on every pause of a moving
+// pointer, nor right after a release, when a gesture may follow).
+struct Hover {POINT at{};ULONGLONG since{};RECT strip{};bool read{};};
 Hover hovering;
 void HoverTick(){
     if(drag||arranging){Place(hover,RECT{});return;}
     CURSORINFO cursor{sizeof(cursor)};
     static const HCURSOR acrossCursor=LoadCursor(nullptr,IDC_SIZEWE),downCursor=LoadCursor(nullptr,IDC_SIZENS);
-    if(!GetCursorInfo(&cursor)||!(cursor.flags&CURSOR_SHOWING)||(cursor.hCursor!=acrossCursor&&cursor.hCursor!=downCursor)){
+    if(!GetCursorInfo(&cursor)||!(cursor.flags&CURSOR_SHOWING)||(cursor.hCursor!=acrossCursor&&cursor.hCursor!=downCursor)||
+       (GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000){
         hovering={};Place(hover,RECT{});return;
     }
     const ULONGLONG now=GetTickCount64();
     if(cursor.ptScreenPos.x!=hovering.at.x||cursor.ptScreenPos.y!=hovering.at.y||!hovering.since){
-        hovering={cursor.ptScreenPos,now,{}};Place(hover,RECT{});
+        hovering={cursor.ptScreenPos,now,{},false};Place(hover,RECT{});return;
+    }
+    if(!hovering.read){
+        if(now-hovering.since<100)return;
+        hovering.read=true;
         HWND window=GetAncestor(WindowFromPoint(cursor.ptScreenPos),GA_ROOT);Bounds b;
         if(!window||!Arrangeable(window)||IsZoomed(window)||!ReadBounds(window,b))return;
         const int tolerance=ToleranceFor(window);const LONG thickness=DividerThickness(window);
@@ -587,7 +614,6 @@ void HoverTick(){
             if(link.Any()&&!NativePair(arranged,b,t,link,tolerance))snap::AddBars(strip,b.frame,t.bounds.frame,link,thickness,edges);
         }
         hovering.strip=IsRectEmpty(&strip.line[1])?strip.line[0]:strip.line[1];
-        return;
     }
     if(now-hovering.since>=150)Place(hover,hovering.strip);
 }

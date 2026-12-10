@@ -126,6 +126,8 @@ int wmain(int argc,wchar_t** argv){
     check("work_area_edges_never_link",!snap::Linked(RECT{0,0,1000,800},leftHalf,screen).Any());
     check("unrelated_window_does_not_follow",!snap::Linked(leftHalf,RECT{650,100,950,700},screen).Any());
     check("minimum_size_stops_follower",same(snap::Follow(RECT{600,0,1000,800},pair,RECT{0,0,950,800},SIZE{200,100}),RECT{800,0,1000,800}));
+    check("minimum_height_stops_dragged_row_edge",same(snap::Limit(topRight,RECT{600,0,1000,780},bottomRight,stack,SIZE{100,150}),RECT{600,0,1000,650})&&same(snap::Limit(topRight,RECT{600,0,1000,300},bottomRight,stack,SIZE{100,150}),RECT{600,0,1000,300}));
+    check("minimum_width_stops_dragged_column_edge",same(snap::Limit(RECT{0,0,600,800},RECT{0,0,950,800},RECT{600,0,1000,800},pair,SIZE{200,100}),RECT{0,0,800,800}));
     check("minimum_height_stops_follower",same(snap::Follow(bottomRight,stack,RECT{600,0,1000,780},SIZE{100,150}),RECT{600,650,1000,800}));
     std::wstring key=L"Software\\Win10NativePatch\\Tests\\Split-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
     snap::Preferences preferences(key);

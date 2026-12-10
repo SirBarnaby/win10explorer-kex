@@ -159,6 +159,14 @@ RECT Follow(const RECT& other,const Link& link,const RECT& dragged,SIZE minimum)
     if(link.edge[3])r.bottom=std::max(dragged.*link.edge[3],r.top+minimum.cy);
     return r;
 }
+RECT Limit(const RECT& start,const RECT& dragged,const RECT& other,const Link& link,SIZE minimum){
+    RECT r=dragged;
+    if(link.edge[0])r.*link.edge[0]=std::min(r.*link.edge[0],std::max(other.right-minimum.cx,start.*link.edge[0]));
+    if(link.edge[2])r.*link.edge[2]=std::max(r.*link.edge[2],std::min(other.left+minimum.cx,start.*link.edge[2]));
+    if(link.edge[1])r.*link.edge[1]=std::min(r.*link.edge[1],std::max(other.bottom-minimum.cy,start.*link.edge[1]));
+    if(link.edge[3])r.*link.edge[3]=std::max(r.*link.edge[3],std::min(other.top+minimum.cy,start.*link.edge[3]));
+    return r;
+}
 Motion Classify(const RECT& start,const RECT& now,int tolerance){
     if(EqualRect(&start,&now))return Motion::Still;
     const bool across=Close(now.left,start.left,tolerance)||Close(now.right,start.right,tolerance),

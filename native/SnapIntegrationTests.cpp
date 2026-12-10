@@ -279,6 +279,8 @@ RowDrag DragTopEdge(HWND h,long to,int steps=20,DWORD pause=20){
         trace.push_back("top edge hit="+std::to_string(reinterpret_cast<ULONG_PTR>(hit))+" part="+std::to_string(part)+" hover="+std::to_string(seen.hover));
         bool down=Mouse(MOUSEEVENTF_LEFTDOWN);
         ULONGLONG ready=GetTickCount64()+1200;while(!sizing&&GetTickCount64()<ready)Sleep(5);
+        GUITHREADINFO gui{sizeof(gui)};GetGUIThreadInfo(0,&gui);
+        trace.push_back("top edge sizing="+std::to_string(sizing.load())+" capture="+std::to_string(reinterpret_cast<ULONG_PTR>(gui.hwndCapture))+" moving="+std::to_string((gui.flags&GUI_INMOVESIZE)!=0));
         for(int step=1;step<=steps;++step){MovePointer(x,from+(to-from)*step/steps);Sleep(pause);sampleBar();}
         Sleep(150);sampleBar();
         bool up=Mouse(MOUSEEVENTF_LEFTUP);
@@ -293,9 +295,10 @@ RowDrag DragTopEdge(HWND h,long to,int steps=20,DWORD pause=20){
     return seen;
 }
 // After a long row drag, the window above must end on the dragged top edge
-// once the receiver has settled (a slow window can trail the pointer).
+// once the receiver has settled (a slow window can trail the pointer by
+// seconds: Explorer in the lab takes about 7 s for a 60-step drag).
 bool RowsMeet(){
-    WaitUntil([]{return Near(Frame(windows[0]).bottom,Frame(windows[1]).top);},3500);
+    WaitUntil([]{return Near(Frame(windows[0]).bottom,Frame(windows[1]).top);},9000);
     trace.push_back("rows top="+Rect(Frame(windows[0]))+" bottom="+Rect(Frame(windows[1])));
     return Near(Frame(windows[0]).bottom,Frame(windows[1]).top)&&Near(Frame(windows[0]).left,Frame(windows[1]).left);
 }
@@ -385,8 +388,14 @@ void StudyDrag(Study& study,const std::string& name,POINT from,POINT to,int step
 }
 // Arranges the pair as `left`/`right` halves with Windows' own command, or
 // stacks it in the right column with the product.
+// The top window snaps up beside the bottom window where that one still is,
+// so after a drag moved the row line it takes a second round to meet at half.
 bool StudyStack(){
-    return Product(windows[0],L"right")&&Product(windows[0],L"up")&&Product(windows[1],L"right")&&Product(windows[1],L"down");
+    for(int round=0;round<2;++round){
+        if(!(Product(windows[0],L"right")&&Product(windows[0],L"up")&&Product(windows[1],L"right")&&Product(windows[1],L"down")))return false;
+        if(Near(Frame(windows[0]).bottom,Frame(windows[1]).top))return true;
+    }
+    return false;
 }
 void DividerStudy(const std::wstring& dir){
     CreateDirectoryW(dir.c_str(),nullptr);

@@ -55,6 +55,10 @@ Link Linked(const RECT& dragged,const RECT& other,const RECT& work,int tolerance
 // The neighbour's frame for the dragged frame's current position. Linked edges
 // stop where the neighbour would get smaller than `minimum` (visible frame).
 RECT Follow(const RECT& other,const Link& link,const RECT& dragged,SIZE minimum);
+// The dragged frame held where the neighbour reaches minimum, as Windows' own
+// divider stops: a linked edge goes no further than Follow lets the neighbour
+// shrink, nor back past where it started (start).
+RECT Limit(const RECT& start,const RECT& dragged,const RECT& other,const Link& link,SIZE minimum);
 // What a frame change during Windows' move/size loop is: nothing yet, an
 // edge drag (on each axis one edge stays within `tolerance` of where it
 // started) or a move (both edges of an axis shifted). Some windows nudge an
