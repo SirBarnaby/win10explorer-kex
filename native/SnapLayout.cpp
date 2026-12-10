@@ -159,6 +159,12 @@ RECT Follow(const RECT& other,const Link& link,const RECT& dragged,SIZE minimum)
     if(link.edge[3])r.bottom=std::max(dragged.*link.edge[3],r.top+minimum.cy);
     return r;
 }
+Motion Classify(const RECT& start,const RECT& now,int tolerance){
+    if(EqualRect(&start,&now))return Motion::Still;
+    const bool across=Close(now.left,start.left,tolerance)||Close(now.right,start.right,tolerance),
+               down=Close(now.top,start.top,tolerance)||Close(now.bottom,start.bottom,tolerance);
+    return across&&down?Motion::Edge:Motion::Move;
+}
 void AddBars(Bars& bars,const RECT& dragged,const RECT& other,const Link& link,LONG thickness){
     for(int edge=0;edge<4;++edge){
         if(!link.edge[edge])continue;

@@ -111,6 +111,10 @@ int wmain(int argc,wchar_t** argv){
     snap::Bars columnBars;snap::AddBars(columnBars,RECT{0,0,700,800},topRight,snap::Linked(leftHalf,topRight,screen),8);
     snap::AddBars(columnBars,RECT{0,0,700,800},bottomRight,snap::Linked(leftHalf,bottomRight,screen),8);
     check("column_drag_bar_spans_both_corners",same(columnBars.line[0],RECT{700,0,708,800})&&IsRectEmpty(&columnBars.line[1]));
+    check("motion_still_edge_move",snap::Classify(topRight,topRight)==snap::Motion::Still&&
+        snap::Classify(bottomRight,RECT{600,120,1000,800})==snap::Motion::Edge&&snap::Classify(bottomRight,RECT{580,400,980,780})==snap::Motion::Move);
+    check("motion_one_pixel_nudge_is_still_an_edge_drag",snap::Classify(bottomRight,RECT{601,90,1000,799})==snap::Motion::Edge);
+    check("motion_corner_drag_is_an_edge_drag",snap::Classify(bottomRight,RECT{500,300,1000,800})==snap::Motion::Edge);
     check("work_area_edges_never_link",!snap::Linked(RECT{0,0,1000,800},leftHalf,screen).Any());
     check("unrelated_window_does_not_follow",!snap::Linked(leftHalf,RECT{650,100,950,700},screen).Any());
     check("minimum_size_stops_follower",same(snap::Follow(RECT{600,0,1000,800},pair,RECT{0,0,950,800},SIZE{200,100}),RECT{800,0,1000,800}));

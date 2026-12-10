@@ -2,6 +2,7 @@
 #include <dwmapi.h>
 #include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
@@ -269,6 +270,121 @@ bool DragTopEdge(HWND h,long to,bool& barSeen){
     trace.push_back("top edge after="+Rect(Frame(h))+" bar="+std::to_string(barSeen)+" barAfter="+std::to_string(DividerBarShown()));
     return delivered;
 }
+// Divider study: pictures and frame timelines of Windows' own column bar and
+// of the receiver's bars, so the receiver's look can be matched to Windows'.
+// Files go to `dir`: BMP crops and full screens, and divider-study.json.
+struct Study {
+    std::wstring dir;std::string json;unsigned pictures{};
+    void Note(const std::string& entry){json+=(json.empty()?"":",")+entry;}
+    // Saves the screen rectangle `r` as a 24-bit BMP named `name`.
+    void Picture(const std::string& name,RECT r){
+        RECT screen{GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),0,0};
+        screen.right=screen.left+GetSystemMetrics(SM_CXVIRTUALSCREEN);screen.bottom=screen.top+GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        if(!IntersectRect(&r,&r,&screen))return;
+        const int w=r.right-r.left,h=r.bottom-r.top,stride=(w*3+3)&~3;
+        HDC source=GetDC(nullptr),memory=CreateCompatibleDC(source);
+        BITMAPINFO info{};info.bmiHeader={sizeof(BITMAPINFOHEADER),w,h,1,24,BI_RGB};
+        void* bits{};HBITMAP bitmap=CreateDIBSection(source,&info,DIB_RGB_COLORS,&bits,nullptr,0);
+        if(bitmap&&bits){
+            HGDIOBJ old=SelectObject(memory,bitmap);
+            BitBlt(memory,0,0,w,h,source,r.left,r.top,SRCCOPY|CAPTUREBLT);
+            SelectObject(memory,old);GdiFlush();
+            BITMAPFILEHEADER file{0x4D42,static_cast<DWORD>(sizeof(BITMAPFILEHEADER)+sizeof(BITMAPINFOHEADER)+stride*h),0,0,sizeof(BITMAPFILEHEADER)+sizeof(BITMAPINFOHEADER)};
+            std::ofstream out(std::filesystem::path(dir+L"\\"+std::wstring(name.begin(),name.end())+L".bmp"),std::ios::binary);
+            out.write(reinterpret_cast<const char*>(&file),sizeof(file));
+            out.write(reinterpret_cast<const char*>(&info.bmiHeader),sizeof(BITMAPINFOHEADER));
+            out.write(static_cast<const char*>(bits),static_cast<std::streamsize>(stride)*h);
+            ++pictures;
+        }
+        if(bitmap)DeleteObject(bitmap);
+        DeleteDC(memory);ReleaseDC(nullptr,source);
+    }
+};
+// Every visible receiver bar, as JSON.
+std::string Bars(){
+    std::string list;HWND bar=nullptr;
+    while((bar=FindWindowExW(nullptr,bar,snap::DividerClass,nullptr))!=nullptr){
+        if(!IsWindowVisible(bar))continue;
+        RECT r{};GetWindowRect(bar,&r);list+=(list.empty()?"":",")+Rect(r);
+    }
+    return "["+list+"]";
+}
+std::string Sample(ULONGLONG start,const char* phase){
+    return "{\"ms\":"+std::to_string(GetTickCount64()-start)+",\"phase\":\""+phase+"\",\"a\":"+Rect(Frame(windows[0]))+",\"b\":"+Rect(Frame(windows[1]))+
+        ",\"bars\":"+Bars()+",\"sizing\":"+(sizing?"true":"false")+"}";
+}
+// Presses at `from`, moves to `to` in `steps`, releases. Pictures of `crop`
+// at hover, press, during the drag and on a timeline after release; every
+// step is sampled. Runs the input on its own thread, as DragDivider does.
+void StudyDrag(Study& study,const std::string& name,POINT from,POINT to,int steps,DWORD stepMs,RECT crop,bool pictures){
+    sizing=false;std::atomic<bool> done=false;
+    std::thread input([&]{
+        const ULONGLONG start=GetTickCount64();
+        MovePointer(from.x,from.y);
+        for(DWORD at:{0u,150u,400u,800u}){while(GetTickCount64()-start<at)Sleep(2);if(pictures)study.Picture(name+"-hover-"+std::to_string(at),crop);}
+        study.Note(Sample(start,"hover"));
+        Mouse(MOUSEEVENTF_LEFTDOWN);
+        ULONGLONG ready=GetTickCount64()+1200;while(!sizing&&GetTickCount64()<ready)Sleep(5);
+        if(pictures){Sleep(30);study.Picture(name+"-press",crop);}
+        study.Note(Sample(start,"press"));
+        for(int step=1;step<=steps;++step){
+            MovePointer(from.x+(to.x-from.x)*step/steps,from.y+(to.y-from.y)*step/steps);Sleep(stepMs);
+            study.Note(Sample(start,"drag"));
+            if(pictures&&(step==steps/4||step==steps/2||step==steps))study.Picture(name+"-drag-"+std::to_string(step),crop);
+        }
+        Sleep(300);study.Note(Sample(start,"hold"));
+        if(pictures){study.Picture(name+"-hold",crop);
+            RECT whole{GetSystemMetrics(SM_XVIRTUALSCREEN),GetSystemMetrics(SM_YVIRTUALSCREEN),0,0};
+            whole.right=whole.left+GetSystemMetrics(SM_CXVIRTUALSCREEN);whole.bottom=whole.top+GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            study.Picture(name+"-hold-full",whole);}
+        Mouse(MOUSEEVENTF_LEFTUP);
+        const ULONGLONG released=GetTickCount64();
+        for(DWORD at:{0u,16u,33u,66u,100u,150u,250u,400u,700u}){
+            while(GetTickCount64()-released<at)Sleep(1);
+            if(pictures)study.Picture(name+"-release-"+std::to_string(at),crop);
+            study.Note(Sample(start,"release"));
+        }
+        done=true;
+    });
+    WaitUntil([&]{return done.load();},15000);input.join();Pump(300);
+}
+// Arranges the pair as `left`/`right` halves with Windows' own command, or
+// stacks it in the right column with the product.
+bool StudyStack(){
+    return Product(windows[0],L"right")&&Product(windows[0],L"up")&&Product(windows[1],L"right")&&Product(windows[1],L"down");
+}
+void DividerStudy(const std::wstring& dir,bool generic){
+    CreateDirectoryW(dir.c_str(),nullptr);
+    Study study{dir};
+    const long height=work.bottom-work.top;
+    if(generic){
+        // Windows' own bar between two arranged halves.
+        if(NativeSide(windows[0],VK_LEFT)&&NativeSide(windows[1],VK_RIGHT)&&Focus(windows[0])){
+            const long x=Frame(windows[0]).right,y=work.top+height/2;
+            study.Note("{\"study\":\"native-column\",\"boundary\":"+std::to_string(x)+"}");
+            StudyDrag(study,"native-column",POINT{x-1,y},POINT{x-300,y},30,16,RECT{x-420,y-120,x+120,y+120},true);
+        }else study.Note("{\"study\":\"native-column\",\"error\":\"pair not arranged\"}");
+    }
+    // The receiver's row bar between a top and a bottom window.
+    if(StudyStack()&&Focus(windows[1])){
+        const RECT bottom=Frame(windows[1]);const long x=(bottom.left+bottom.right)/2,y=bottom.top;
+        study.Note("{\"study\":\"receiver-row\",\"line\":"+std::to_string(y)+"}");
+        StudyDrag(study,"receiver-row",POINT{x,y},POINT{x,y-height/6},30,16,RECT{x-160,y-height/6-120,x+160,y+120},generic);
+        // Long drags, slow then fast: the bar must stay on the edge at every step.
+        if(StudyStack()&&Focus(windows[1])){
+            const RECT b2=Frame(windows[1]);
+            study.Note("{\"study\":\"receiver-row-far-slow\",\"line\":"+std::to_string(b2.top)+"}");
+            StudyDrag(study,"far-slow",POINT{x,b2.top},POINT{x,work.top+height/8},60,8,RECT{},false);
+        }
+        if(StudyStack()&&Focus(windows[1])){
+            const RECT b3=Frame(windows[1]);
+            study.Note("{\"study\":\"receiver-row-far-fast\",\"line\":"+std::to_string(b3.top)+"}");
+            StudyDrag(study,"far-fast",POINT{x,b3.top},POINT{x,work.bottom-height/8},6,5,RECT{},false);
+        }
+    }else study.Note("{\"study\":\"receiver-row\",\"error\":\"stack failed\"}");
+    std::ofstream(std::filesystem::path(dir+L"\\divider-study.json"))<<"{\"work\":"<<Rect(work)<<",\"pictures\":"<<study.pictures<<",\"samples\":["<<study.json<<"]}\n";
+    trace.push_back("divider study pictures="+std::to_string(study.pictures));
+}
 }
 int wmain(int argc,wchar_t** argv){
     // argv: output [explorerFrameA explorerFrameB [--stock]]. --stock accepts
@@ -437,6 +553,11 @@ int wmain(int argc,wchar_t** argv){
         check("row_line_drag_shows_black_bar",dragged&&barSeen&&!DividerBarShown());
         check("row_line_drag_moves_window_above_on_release",dragged&&Near(Frame(windows[1]).top,row)&&Near(Frame(windows[0]).bottom,Frame(windows[1]).top));
         DestroyWindow(extra);Pump(200);
+    }
+    // The study writes beside the results file; it checks nothing itself.
+    {
+        std::wstring dir=argv[1];const auto slash=dir.find_last_of(L"\\/");dir=(slash==std::wstring::npos?std::wstring(L"."):dir.substr(0,slash))+(externalFrames?L"\\divider-study-explorer":L"\\divider-study");
+        DividerStudy(dir,!externalFrames);
     }
     if(externalFrames&&!stock)check("real_explorer_headers_survive_snap_and_divider_changes",HeaderVisible(windows[0])&&HeaderVisible(windows[1]));
     RECT afterLeft=Frame(windows[0]),afterRight=Frame(windows[1]);

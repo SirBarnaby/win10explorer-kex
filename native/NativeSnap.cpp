@@ -345,7 +345,9 @@ void HideBars(){for(int index:{0,1})PlaceBar(index,RECT{});}
 // a black bar marks the new edge while the drag runs and the neighbours take
 // their place when the button is released.
 struct Follower {HWND window{};snap::Link link;RECT frame{},margin{};bool native{};};
-struct Drag {HWND window{};Bounds bounds;std::vector<Follower> followers;HWINEVENTHOOK moves{};int thickness{};};
+// last: the dragged frame at the last step that was an edge drag. sizing:
+// an edge drag has been seen, so a stray frame no longer ends the drag.
+struct Drag {HWND window{};Bounds bounds;std::vector<Follower> followers;HWINEVENTHOOK moves{};int thickness{};RECT last{};bool sizing{};};
 std::optional<Drag> drag;
 HWINEVENTHOOK resizeEvents{};
 void EndDrag(){
@@ -353,23 +355,27 @@ void EndDrag(){
     if(drag&&drag->moves)UnhookWinEvent(drag->moves);
     drag.reset();
 }
-// The dragged frame now, or nothing once the drag has turned into a move:
-// an edge drag keeps the opposite edges in place, a title-bar drag moves all
-// four (Windows unsnaps the window) and then nothing follows.
-std::optional<RECT> DraggedFrame(const Drag& d){
+// Reads the dragged frame and keeps the last one that was an edge drag.
+// Returns false once the drag turned out to be a move: a title-bar drag
+// moves all four edges (Windows unsnaps the window) and nothing follows.
+// After the first edge step, a frame that looks like a move is only skipped:
+// a long drag must not lose its neighbours to one odd frame.
+bool ReadDrag(Drag& d){
     RECT f{};
-    if(IsZoomed(d.window)||FAILED(DwmGetWindowAttribute(d.window,DWMWA_EXTENDED_FRAME_BOUNDS,&f,sizeof(f))))return std::nullopt;
-    const RECT& s=d.bounds.frame;
-    if(!((f.left==s.left||f.right==s.right)&&(f.top==s.top||f.bottom==s.bottom)))return std::nullopt;
-    return f;
+    if(IsZoomed(d.window))return false;
+    if(FAILED(DwmGetWindowAttribute(d.window,DWMWA_EXTENDED_FRAME_BOUNDS,&f,sizeof(f))))return d.sizing;
+    switch(snap::Classify(d.bounds.frame,f)){
+    case snap::Motion::Edge:d.last=f;d.sizing=true;return true;
+    case snap::Motion::Move:return d.sizing;
+    default:return true;
+    }
 }
 // Draws the bars at the dragged window's current edges.
-void TrackDrag(const Drag& d){
-    const auto f=DraggedFrame(d);
-    if(!f){EndDrag();return;}
-    if(EqualRect(&*f,&d.bounds.frame))return;
+void TrackDrag(Drag& d){
+    if(!ReadDrag(d)){EndDrag();return;}
+    if(!d.sizing)return;
     snap::Bars bars;
-    for(const auto& follower:d.followers)if(!follower.native)snap::AddBars(bars,*f,follower.frame,follower.link,d.thickness);
+    for(const auto& follower:d.followers)if(!follower.native)snap::AddBars(bars,d.last,follower.frame,follower.link,d.thickness);
     for(int index:{0,1})PlaceBar(index,bars.line[index]);
 }
 void CALLBACK DragMoved(HWINEVENTHOOK,DWORD,HWND h,LONG object,LONG child,DWORD,DWORD){
@@ -385,7 +391,7 @@ void BeginDrag(HWND window){
     const std::vector<Tile> tiles=LayoutTiles(window,b,tolerance);
     const bool arranged=isWindowArranged&&isWindowArranged(window);
     if(!arranged&&!snap::Locate(b.frame,b.work,Frames(tiles),tolerance).cell)return;
-    Drag d;d.window=window;d.bounds=b;d.thickness=MulDiv(8,static_cast<int>(GetDpiForWindow(window)),96);
+    Drag d;d.window=window;d.bounds=b;d.last=b.frame;d.thickness=MulDiv(8,static_cast<int>(GetDpiForWindow(window)),96);
     for(const auto& t:tiles){
         const snap::Link link=snap::Linked(b.frame,t.bounds.frame,b.work,tolerance);
         if(!link.Any())continue;
@@ -412,8 +418,8 @@ void BeginDrag(HWND window){
 void FinishDrag(HWND window){
     if(!drag||drag->window!=window)return;
     HideBars();
-    const auto f=DraggedFrame(*drag);
-    if(!f||EqualRect(&*f,&drag->bounds.frame)){EndDrag();return;}
+    if(!ReadDrag(*drag)||!drag->sizing){EndDrag();return;}
+    const RECT* f=&drag->last;
     Bounds now;
     const bool measured=ReadBounds(window,now);
     bool saved=false;

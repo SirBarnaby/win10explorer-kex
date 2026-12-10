@@ -55,6 +55,13 @@ Link Linked(const RECT& dragged,const RECT& other,const RECT& work,int tolerance
 // The neighbour's frame for the dragged frame's current position. Linked edges
 // stop where the neighbour would get smaller than `minimum` (visible frame).
 RECT Follow(const RECT& other,const Link& link,const RECT& dragged,SIZE minimum);
+// What a frame change during Windows' move/size loop is: nothing yet, an
+// edge drag (on each axis one edge stays within `tolerance` of where it
+// started) or a move (both edges of an axis shifted). Some windows nudge an
+// opposite edge by a pixel while they lay out a resize; that is still an
+// edge drag.
+enum class Motion {Still,Edge,Move};
+Motion Classify(const RECT& start,const RECT& now,int tolerance=2);
 // The black bars that mark the dragged frame's linked edges while the drag
 // runs, on the neighbour's side of each edge: [0] the column line, [1] the
 // row line. An empty RECT is a bar not shown.
