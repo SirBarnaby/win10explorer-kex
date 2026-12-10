@@ -64,9 +64,10 @@ enum class Motion {Still,Edge,Move};
 Motion Classify(const RECT& start,const RECT& now,int tolerance=2);
 // The black bars that mark the dragged frame's linked edges while the drag
 // runs, on the neighbour's side of each edge: [0] the column line, [1] the
-// row line. An empty RECT is a bar not shown.
+// row line. Only edges that moved since `start` get a bar. An empty RECT is
+// a bar not shown.
 struct Bars {RECT line[2]{};};
-void AddBars(Bars& bars,const RECT& dragged,const RECT& other,const Link& link,LONG thickness);
+void AddBars(Bars& bars,const RECT& start,const RECT& dragged,const RECT& other,const Link& link,LONG thickness);
 // Does a tile's opposite edge meet this edge of the frame? edge: 0 left,
 // 1 top, 2 right, 3 bottom.
 bool Meets(const RECT& frame,int edge,const std::vector<RECT>& tiles,int tolerance);

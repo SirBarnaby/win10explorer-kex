@@ -165,9 +165,9 @@ Motion Classify(const RECT& start,const RECT& now,int tolerance){
                down=Close(now.top,start.top,tolerance)||Close(now.bottom,start.bottom,tolerance);
     return across&&down?Motion::Edge:Motion::Move;
 }
-void AddBars(Bars& bars,const RECT& dragged,const RECT& other,const Link& link,LONG thickness){
+void AddBars(Bars& bars,const RECT& start,const RECT& dragged,const RECT& other,const Link& link,LONG thickness){
     for(int edge=0;edge<4;++edge){
-        if(!link.edge[edge])continue;
+        if(!link.edge[edge]||dragged.*link.edge[edge]==start.*link.edge[edge])continue;
         const LONG at=dragged.*link.edge[edge];
         const bool column=edge==0||edge==2,after=edge<2;
         RECT r=column?RECT{after?at:at-thickness,std::max(dragged.top,other.top),after?at+thickness:at,std::min(dragged.bottom,other.bottom)}

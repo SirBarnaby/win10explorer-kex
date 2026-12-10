@@ -344,32 +344,49 @@ void StudyDrag(Study& study,const std::string& name,POINT from,POINT to,int step
             if(pictures)study.Picture(name+"-release-"+std::to_string(at),crop);
             study.Note(Sample(start,"release"));
         }
+        // A slow window (Explorer) may still be working through the drag:
+        // Windows ends its sizing loop only once the window has caught up.
+        ULONGLONG ended=GetTickCount64()+5000;while(sizing&&GetTickCount64()<ended)Sleep(5);
+        study.Note("{\"loopEndedMs\":"+std::to_string(GetTickCount64()-released)+"}");
+        for(DWORD after:{0u,100u,300u,800u}){Sleep(after);study.Note(Sample(start,"settled"));}
+        if(pictures)study.Picture(name+"-settled",crop);
         done=true;
     });
-    WaitUntil([&]{return done.load();},15000);input.join();Pump(300);
+    WaitUntil([&]{return done.load();},25000);input.join();Pump(300);
 }
 // Arranges the pair as `left`/`right` halves with Windows' own command, or
 // stacks it in the right column with the product.
 bool StudyStack(){
     return Product(windows[0],L"right")&&Product(windows[0],L"up")&&Product(windows[1],L"right")&&Product(windows[1],L"down");
 }
-void DividerStudy(const std::wstring& dir,bool generic){
+void DividerStudy(const std::wstring& dir){
     CreateDirectoryW(dir.c_str(),nullptr);
     Study study{dir};
     const long height=work.bottom-work.top;
-    if(generic){
-        // Windows' own bar between two arranged halves.
-        if(NativeSide(windows[0],VK_LEFT)&&NativeSide(windows[1],VK_RIGHT)&&Focus(windows[0])){
-            const long x=Frame(windows[0]).right,y=work.top+height/2;
-            study.Note("{\"study\":\"native-column\",\"boundary\":"+std::to_string(x)+"}");
-            StudyDrag(study,"native-column",POINT{x-1,y},POINT{x-300,y},30,16,RECT{x-420,y-120,x+120,y+120},true);
-        }else study.Note("{\"study\":\"native-column\",\"error\":\"pair not arranged\"}");
+    // Windows' own bar between two arranged halves. The pair starts from
+    // floating, so an earlier stack cannot pass for halves.
+    const long width=work.right-work.left;
+    auto halves=[&]{
+        const RECT a=Frame(windows[0]),b=Frame(windows[1]);
+        return arranged(windows[0])&&arranged(windows[1])&&Near(a.left,work.left)&&Near(b.right,work.right)&&Near(a.right,b.left)&&
+            Near(a.top,work.top)&&Near(b.top,work.top)&&Near(a.bottom,work.bottom)&&Near(b.bottom,work.bottom);
+    };
+    bool paired=false;
+    for(int attempt=0;attempt<2&&!paired;++attempt){
+        Unsnapped(windows[0],RECT{work.left+60,work.top+60,work.left+width/2,work.top+height/2});
+        Unsnapped(windows[1],RECT{work.left+width/2,work.top+120,work.right-60,work.top+height/2+60});
+        paired=NativeSide(windows[0],VK_LEFT)&&NativeSide(windows[1],VK_RIGHT)&&halves();
     }
+    if(paired&&Focus(windows[0])){
+        const long x=Frame(windows[0]).right,y=work.top+height/2;
+        study.Note("{\"study\":\"native-column\",\"a\":"+Rect(Frame(windows[0]))+",\"b\":"+Rect(Frame(windows[1]))+"}");
+        StudyDrag(study,"native-column",POINT{x-1,y},POINT{x-width/6,y},30,16,RECT{x-width/6-160,y-120,x+160,y+120},true);
+    }else study.Note("{\"study\":\"native-column\",\"error\":\"pair not arranged\",\"a\":"+Rect(Frame(windows[0]))+",\"b\":"+Rect(Frame(windows[1]))+"}");
     // The receiver's row bar between a top and a bottom window.
     if(StudyStack()&&Focus(windows[1])){
         const RECT bottom=Frame(windows[1]);const long x=(bottom.left+bottom.right)/2,y=bottom.top;
         study.Note("{\"study\":\"receiver-row\",\"line\":"+std::to_string(y)+"}");
-        StudyDrag(study,"receiver-row",POINT{x,y},POINT{x,y-height/6},30,16,RECT{x-160,y-height/6-120,x+160,y+120},generic);
+        StudyDrag(study,"receiver-row",POINT{x,y},POINT{x,y-height/6},30,16,RECT{x-160,y-height/6-120,x+160,y+120},true);
         // Long drags, slow then fast: the bar must stay on the edge at every step.
         if(StudyStack()&&Focus(windows[1])){
             const RECT b2=Frame(windows[1]);
@@ -511,7 +528,6 @@ int wmain(int argc,wchar_t** argv){
         const long middleY=work.top+height/2;
         HWND extra=CreateWindowExW(0,c.lpszClassName,L"Native Snap Test - Third",WS_OVERLAPPEDWINDOW|WS_VISIBLE,work.left+400,work.top+200,600,400,nullptr,nullptr,c.hInstance,nullptr);
         ShowWindow(extra,SW_SHOWNORMAL);Pump(300);
-        const long forty=work.left+width*4/10;
         bool opened=Unsnapped(windows[0],RECT{work.left,work.top,forty,work.bottom});
         check("right_fills_beside_window_that_opened_on_the_left",opened&&Product(windows[1],L"right")&&arranged(windows[1])&&
             Same(Frame(windows[1]),RECT{Frame(windows[0]).right,work.top,work.right,work.bottom}));
@@ -557,7 +573,7 @@ int wmain(int argc,wchar_t** argv){
     // The study writes beside the results file; it checks nothing itself.
     {
         std::wstring dir=argv[1];const auto slash=dir.find_last_of(L"\\/");dir=(slash==std::wstring::npos?std::wstring(L"."):dir.substr(0,slash))+(externalFrames?L"\\divider-study-explorer":L"\\divider-study");
-        DividerStudy(dir,!externalFrames);
+        DividerStudy(dir);
     }
     if(externalFrames&&!stock)check("real_explorer_headers_survive_snap_and_divider_changes",HeaderVisible(windows[0])&&HeaderVisible(windows[1]));
     RECT afterLeft=Frame(windows[0]),afterRight=Frame(windows[1]);
