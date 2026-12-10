@@ -243,32 +243,61 @@ bool Unsnapped(HWND h,RECT wanted){
     return placed&&!arranged(h);
 }
 bool Same(const RECT& a,const RECT& b){return Near(a.left,b.left)&&Near(a.top,b.top)&&Near(a.right,b.right)&&Near(a.bottom,b.bottom);}
-bool DividerBarShown(){
-    HWND bar=FindWindowW(snap::DividerClass,nullptr);
-    return bar&&IsWindowVisible(bar);
+// The first visible receiver overlay of `type` (containing `at`, when given).
+bool Overlay(const wchar_t* type,RECT* found=nullptr,const POINT* at=nullptr){
+    for(HWND w=FindWindowExW(nullptr,nullptr,type,nullptr);w;w=FindWindowExW(nullptr,w,type,nullptr)){
+        RECT r{};
+        if(!IsWindowVisible(w)||!GetWindowRect(w,&r)||(at&&!PtInRect(&r,*at)))continue;
+        if(found)*found=r;
+        return true;
+    }
+    return false;
 }
-// Drags the top edge of `h` from its frame's top line to `to`, as a user
-// would. Returns whether the receiver's black bar showed during the drag.
-bool DragTopEdge(HWND h,long to,bool& barSeen){
-    if(!Focus(h))return false;
+bool DividerBarShown(){return Overlay(snap::DividerClass);}
+// What a row drag showed: Windows' look is a dark strip on hover, a 16 px
+// black bar centred on the dragged edge (at 96 DPI) and a dim on release.
+struct RowDrag {bool delivered{},hover{},bar{},centred{},dim{};};
+// Drags the top edge of `h` from its frame's top line to `to` in `steps`
+// pointer moves `pause` ms apart, as a user would.
+RowDrag DragTopEdge(HWND h,long to,int steps=20,DWORD pause=20){
+    RowDrag seen;
+    if(!Focus(h))return seen;
     RECT start=Frame(h);const long x=(start.left+start.right)/2,from=start.top;
-    sizing=false;barSeen=false;bool delivered=false;std::atomic<bool> done=false;
+    sizing=false;std::atomic<bool> done=false;
+    auto sampleBar=[&]{
+        RECT bar{};
+        if(!Overlay(snap::DividerClass,&bar))return;
+        seen.bar=true;
+        const long edge=Frame(h).top;
+        if(bar.bottom-bar.top==MulDiv(16,static_cast<int>(GetDpiForWindow(h)),96)&&std::abs((bar.top+bar.bottom)/2-edge)<=2)seen.centred=true;
+    };
     std::thread input([&]{
         MovePointer(x,from);Sleep(600);
-        HWND hit=WindowFromPoint(POINT{x,from});DWORD_PTR part{};
+        const POINT at{x,from};seen.hover=Overlay(snap::DimClass,nullptr,&at);
+        HWND hit=WindowFromPoint(at);DWORD_PTR part{};
         SendMessageTimeoutW(hit,WM_NCHITTEST,0,MAKELPARAM(x,from),SMTO_ABORTIFHUNG,150,&part);
-        trace.push_back("top edge hit="+std::to_string(reinterpret_cast<ULONG_PTR>(hit))+" part="+std::to_string(part));
+        trace.push_back("top edge hit="+std::to_string(reinterpret_cast<ULONG_PTR>(hit))+" part="+std::to_string(part)+" hover="+std::to_string(seen.hover));
         bool down=Mouse(MOUSEEVENTF_LEFTDOWN);
         ULONGLONG ready=GetTickCount64()+1200;while(!sizing&&GetTickCount64()<ready)Sleep(5);
-        for(int step=1;step<=20;++step){MovePointer(x,from+(to-from)*step/20);Sleep(20);if(DividerBarShown())barSeen=true;}
-        Sleep(150);if(DividerBarShown())barSeen=true;
+        for(int step=1;step<=steps;++step){MovePointer(x,from+(to-from)*step/steps);Sleep(pause);sampleBar();}
+        Sleep(150);sampleBar();
         bool up=Mouse(MOUSEEVENTF_LEFTUP);
+        ULONGLONG dimUntil=GetTickCount64()+400;
+        while(GetTickCount64()<dimUntil&&!seen.dim){seen.dim=Overlay(snap::DimClass);Sleep(5);}
         ULONGLONG ended=GetTickCount64()+1500;while(sizing&&GetTickCount64()<ended)Sleep(5);
-        delivered=down&&up;done=true;
+        seen.delivered=down&&up;done=true;
     });
-    WaitUntil([&]{return done.load();},6000);input.join();Pump(400);
-    trace.push_back("top edge after="+Rect(Frame(h))+" bar="+std::to_string(barSeen)+" barAfter="+std::to_string(DividerBarShown()));
-    return delivered;
+    WaitUntil([&]{return done.load();},6000+steps*pause);input.join();Pump(400);
+    trace.push_back("top edge after="+Rect(Frame(h))+" bar="+std::to_string(seen.bar)+" centred="+std::to_string(seen.centred)+
+        " dim="+std::to_string(seen.dim)+" barAfter="+std::to_string(DividerBarShown()));
+    return seen;
+}
+// After a long row drag, the window above must end on the dragged top edge
+// once the receiver has settled (a slow window can trail the pointer).
+bool RowsMeet(){
+    WaitUntil([]{return Near(Frame(windows[0]).bottom,Frame(windows[1]).top);},3500);
+    trace.push_back("rows top="+Rect(Frame(windows[0]))+" bottom="+Rect(Frame(windows[1])));
+    return Near(Frame(windows[0]).bottom,Frame(windows[1]).top)&&Near(Frame(windows[0]).left,Frame(windows[1]).left);
 }
 // Divider study: pictures and frame timelines of Windows' own column bar and
 // of the receiver's bars, so the receiver's look can be matched to Windows'.
@@ -564,16 +593,27 @@ int wmain(int argc,wchar_t** argv){
         RECT top=Frame(windows[0]),bottom=Frame(windows[1]);
         trace.push_back("stack top="+Rect(top)+" bottom="+Rect(bottom));
         check("stacked_pair_shares_row_line",stacked&&Near(top.bottom,bottom.top)&&Near(top.left,bottom.left));
-        bool barSeen=false;const long row=bottom.top-height/8;
-        bool dragged=stacked&&DragTopEdge(windows[1],row,barSeen);
-        check("row_line_drag_shows_black_bar",dragged&&barSeen&&!DividerBarShown());
-        check("row_line_drag_moves_window_above_on_release",dragged&&Near(Frame(windows[1]).top,row)&&Near(Frame(windows[0]).bottom,Frame(windows[1]).top));
+        const long row=bottom.top-height/8;
+        const RowDrag drag=stacked?DragTopEdge(windows[1],row):RowDrag{};
+        check("row_line_drag_shows_black_bar",drag.delivered&&drag.bar&&!DividerBarShown());
+        check("row_bar_is_16px_and_centred_on_edge",drag.delivered&&drag.centred);
+        check("row_line_hover_shows_strip",drag.delivered&&drag.hover);
+        check("row_line_release_dims_window_above",drag.delivered&&drag.dim);
+        check("row_line_drag_moves_window_above_on_release",drag.delivered&&Near(Frame(windows[1]).top,row)&&RowsMeet());
         DestroyWindow(extra);Pump(200);
     }
     // The study writes beside the results file; it checks nothing itself.
     {
         std::wstring dir=argv[1];const auto slash=dir.find_last_of(L"\\/");dir=(slash==std::wstring::npos?std::wstring(L"."):dir.substr(0,slash))+(externalFrames?L"\\divider-study-explorer":L"\\divider-study");
         DividerStudy(dir);
+    }
+    // Long row drags, slow and fast, in both runs: Explorer is the slow case.
+    {
+        const long height=work.bottom-work.top;
+        const RowDrag slow=StudyStack()?DragTopEdge(windows[1],work.top+height/8,60,8):RowDrag{};
+        check("long_slow_row_drag_keeps_window_above_on_edge",slow.delivered&&RowsMeet());
+        const RowDrag fast=StudyStack()?DragTopEdge(windows[1],work.bottom-height/8,6,5):RowDrag{};
+        check("long_fast_row_drag_keeps_window_above_on_edge",fast.delivered&&RowsMeet());
     }
     if(externalFrames&&!stock)check("real_explorer_headers_survive_snap_and_divider_changes",HeaderVisible(windows[0])&&HeaderVisible(windows[1]));
     RECT afterLeft=Frame(windows[0]),afterRight=Frame(windows[1]);

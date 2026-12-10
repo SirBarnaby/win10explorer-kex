@@ -165,18 +165,43 @@ Motion Classify(const RECT& start,const RECT& now,int tolerance){
                down=Close(now.top,start.top,tolerance)||Close(now.bottom,start.bottom,tolerance);
     return across&&down?Motion::Edge:Motion::Move;
 }
-void AddBars(Bars& bars,const RECT& start,const RECT& dragged,const RECT& other,const Link& link,LONG thickness){
+unsigned EdgeBit(LONG RECT::* edge){
+    return edge==&RECT::left?LeftEdge:edge==&RECT::top?TopEdge:edge==&RECT::right?RightEdge:edge==&RECT::bottom?BottomEdge:0u;
+}
+namespace {
+void Grow(RECT& into,const RECT& r){
+    if(r.right<=r.left||r.bottom<=r.top)return;
+    if(into.right>into.left)into={std::min(into.left,r.left),std::min(into.top,r.top),std::max(into.right,r.right),std::max(into.bottom,r.bottom)};
+    else into=r;
+}
+}
+void AddBars(Bars& bars,const RECT& dragged,const RECT& other,const Link& link,LONG thickness,unsigned edges){
+    const LONG before=thickness/2,after=thickness-before;
     for(int edge=0;edge<4;++edge){
-        if(!link.edge[edge]||dragged.*link.edge[edge]==start.*link.edge[edge])continue;
+        if(!link.edge[edge]||!(edges&EdgeBit(link.edge[edge])))continue;
         const LONG at=dragged.*link.edge[edge];
-        const bool column=edge==0||edge==2,after=edge<2;
-        RECT r=column?RECT{after?at:at-thickness,std::max(dragged.top,other.top),after?at+thickness:at,std::min(dragged.bottom,other.bottom)}
-                     :RECT{std::max(dragged.left,other.left),after?at:at-thickness,std::min(dragged.right,other.right),after?at+thickness:at};
-        if(r.right<=r.left||r.bottom<=r.top)continue;
-        RECT& line=bars.line[column?0:1];
-        if(line.right>line.left)line={std::min(line.left,r.left),std::min(line.top,r.top),std::max(line.right,r.right),std::max(line.bottom,r.bottom)};
-        else line=r;
+        // `edge` is the neighbour's edge that follows: 0 left, 1 top, 2 right, 3 bottom.
+        const bool column=edge==0||edge==2;
+        const LONG low=column?std::max(dragged.top,other.top):std::max(dragged.left,other.left),
+                   high=column?std::min(dragged.bottom,other.bottom):std::min(dragged.right,other.right);
+        if(high<=low)continue;
+        const int index=column?0:1;
+        Grow(bars.line[index],column?RECT{at-before,low,at+after,high}:RECT{low,at-before,high,at+after});
+        // The neighbour still sits at its old edge: what lies between it and
+        // the bar is the gap.
+        const LONG inner=edge<2?at+after:at-before,mine=column?(edge==0?other.left:other.right):(edge==1?other.top:other.bottom);
+        const LONG from=edge<2?inner:mine,to=edge<2?mine:inner;
+        if(to>from)Grow(bars.gap[index],column?RECT{from,low,to,high}:RECT{low,from,high,to});
     }
+}
+unsigned EdgesAt(const RECT& frame,POINT point,LONG reach){
+    unsigned edges=0;
+    const bool across=point.x>=frame.left-reach&&point.x<=frame.right+reach,down=point.y>=frame.top-reach&&point.y<=frame.bottom+reach;
+    if(down&&std::abs(point.x-frame.left)<=reach)edges|=LeftEdge;
+    if(down&&std::abs(point.x-frame.right)<=reach)edges|=RightEdge;
+    if(across&&std::abs(point.y-frame.top)<=reach)edges|=TopEdge;
+    if(across&&std::abs(point.y-frame.bottom)<=reach)edges|=BottomEdge;
+    return edges;
 }
 std::optional<std::uint32_t> SharedSplit(const RECT& left,const RECT& right,const RECT& work){
     const auto width=static_cast<std::int64_t>(work.right)-work.left;

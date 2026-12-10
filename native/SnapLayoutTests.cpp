@@ -106,15 +106,19 @@ int wmain(int argc,wchar_t** argv){
     RECT topLeft{0,0,600,400},bottomLeft{0,400,600,800};
     auto grid=snap::Linked(topLeft,bottomLeft,screen);
     check("column_bar_keeps_column_straight",grid.edge[2]==&RECT::right&&grid.edge[1]==&RECT::bottom);
-    snap::Bars rowBars;snap::AddBars(rowBars,bottomRight,RECT{600,300,1000,800},topRight,snap::Linked(bottomRight,topRight,screen),8);
-    check("row_drag_bar_sits_above_dragged_top",same(rowBars.line[1],RECT{600,292,1000,300})&&IsRectEmpty(&rowBars.line[0]));
-    snap::Bars columnBars;snap::AddBars(columnBars,leftHalf,RECT{0,0,700,800},topRight,snap::Linked(leftHalf,topRight,screen),8);
-    snap::AddBars(columnBars,leftHalf,RECT{0,0,700,800},bottomRight,snap::Linked(leftHalf,bottomRight,screen),8);
-    check("column_drag_bar_spans_both_corners",same(columnBars.line[0],RECT{700,0,708,800})&&IsRectEmpty(&columnBars.line[1]));
-    // A top-edge drag of the bottom-right window moves only the row line: the
-    // column line it shares with the left window gets no bar.
-    snap::Bars oneLine;snap::AddBars(oneLine,bottomRight,RECT{600,250,1000,800},topRight,snap::Linked(bottomRight,topRight,screen),8);
-    check("only_moved_edges_get_bars",same(oneLine.line[1],RECT{600,242,1000,250})&&IsRectEmpty(&oneLine.line[0]));
+    // Bars: 16 px centred on the dragged edge, and the darkened gap the
+    // dragged window leaves before its neighbour follows.
+    snap::Bars rowBars;snap::AddBars(rowBars,RECT{600,300,1000,800},topRight,snap::Linked(bottomRight,topRight,screen),16,snap::TopEdge);
+    check("row_bar_is_centred_on_dragged_top",same(rowBars.line[1],RECT{600,292,1000,308})&&IsRectEmpty(&rowBars.line[0])&&IsRectEmpty(&rowBars.gap[1]));
+    snap::Bars shrink;snap::AddBars(shrink,RECT{600,550,1000,800},topRight,snap::Linked(bottomRight,topRight,screen),16,snap::TopEdge);
+    check("row_gap_lies_between_neighbour_and_bar",same(shrink.line[1],RECT{600,542,1000,558})&&same(shrink.gap[1],RECT{600,400,1000,542}));
+    snap::Bars columnBars;snap::AddBars(columnBars,RECT{0,0,700,800},topRight,snap::Linked(leftHalf,topRight,screen),16,snap::RightEdge);
+    snap::AddBars(columnBars,RECT{0,0,700,800},bottomRight,snap::Linked(leftHalf,bottomRight,screen),16,snap::RightEdge);
+    check("column_bar_spans_both_corners",same(columnBars.line[0],RECT{692,0,708,800})&&IsRectEmpty(&columnBars.line[1]));
+    snap::Bars oneLine;snap::AddBars(oneLine,RECT{600,250,1000,800},topRight,snap::Linked(bottomRight,topRight,screen),16,snap::TopEdge);
+    check("only_grabbed_edges_get_bars",!IsRectEmpty(&oneLine.line[1])&&IsRectEmpty(&oneLine.line[0]));
+    check("edges_at_pointer",snap::EdgesAt(bottomRight,POINT{800,403},8)==snap::TopEdge&&snap::EdgesAt(bottomRight,POINT{597,402},8)==(snap::TopEdge|snap::LeftEdge)&&
+        snap::EdgesAt(bottomRight,POINT{800,600},8)==0&&snap::EdgesAt(bottomRight,POINT{800,380},8)==0);
     check("motion_still_edge_move",snap::Classify(topRight,topRight)==snap::Motion::Still&&
         snap::Classify(bottomRight,RECT{600,120,1000,800})==snap::Motion::Edge&&snap::Classify(bottomRight,RECT{580,400,980,780})==snap::Motion::Move);
     check("motion_one_pixel_nudge_is_still_an_edge_drag",snap::Classify(bottomRight,RECT{601,90,1000,799})==snap::Motion::Edge);

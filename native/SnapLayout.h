@@ -62,17 +62,26 @@ RECT Follow(const RECT& other,const Link& link,const RECT& dragged,SIZE minimum)
 // edge drag.
 enum class Motion {Still,Edge,Move};
 Motion Classify(const RECT& start,const RECT& now,int tolerance=2);
-// The black bars that mark the dragged frame's linked edges while the drag
-// runs, on the neighbour's side of each edge: [0] the column line, [1] the
-// row line. Only edges that moved since `start` get a bar. An empty RECT is
-// a bar not shown.
-struct Bars {RECT line[2]{};};
-void AddBars(Bars& bars,const RECT& start,const RECT& dragged,const RECT& other,const Link& link,LONG thickness);
+// Windows' own divider, as Windows 10 draws it between two snapped halves
+// (lab pictures, 10 Dec 2026): a bar `thickness` wide centred on the dragged
+// edge, [0] on the column line, [1] on the row line; and the gap the dragged
+// window leaves before the neighbour follows, which Windows darkens. Only the
+// edges in `edges` (Edge bits of the dragged frame) get a bar. An empty RECT
+// is nothing shown.
+enum Edge : unsigned {LeftEdge=1,TopEdge=2,RightEdge=4,BottomEdge=8};
+unsigned EdgeBit(LONG RECT::* edge);
+struct Bars {RECT line[2]{},gap[2]{};};
+void AddBars(Bars& bars,const RECT& dragged,const RECT& other,const Link& link,LONG thickness,unsigned edges);
+// The edges of `frame` within `reach` of `point`: the edges a press there
+// grabs.
+unsigned EdgesAt(const RECT& frame,POINT point,LONG reach);
 // Does a tile's opposite edge meet this edge of the frame? edge: 0 left,
 // 1 top, 2 right, 3 bottom.
 bool Meets(const RECT& frame,int edge,const std::vector<RECT>& tiles,int tolerance);
 // The window class of the black bar NativeSnap shows on a dragged edge.
 inline constexpr wchar_t DividerClass[]=L"Win10NativePatch.NativeSnap.Divider.v1";
+// The translucent overlays: hover strip, darkened gap and release dim.
+inline constexpr wchar_t DimClass[]=L"Win10NativePatch.NativeSnap.Dim.v1";
 // Windows 10 Snap Assist: the window picker that opens beside a side snap.
 inline bool SnapAssistClass(const wchar_t* name){
     return name&&(!wcscmp(name,L"MultitaskingViewFrame")||!wcscmp(name,L"ForegroundStaging"));
