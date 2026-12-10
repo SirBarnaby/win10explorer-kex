@@ -213,7 +213,9 @@ bool SendGestureKeys(WORD arrow){
 bool Gesture(HWND h,WORD arrow){
     if(!Focus(h))return false;
     RECT before=Frame(h);const BOOL zoomed=IsZoomed(h);
-    bool sent=SendGestureKeys(arrow);WaitSettled(h,before,zoomed,1100);SettleSnapAssist(400);return sent;
+    bool sent=SendGestureKeys(arrow);WaitSettled(h,before,zoomed,1100);SettleSnapAssist(400);
+    trace.push_back("gesture arrow="+std::to_string(arrow)+" before="+Rect(before)+" after="+Rect(Frame(h))+" zoomed="+std::to_string(IsZoomed(h))+" arranged="+std::to_string(arranged(h)));
+    return sent;
 }
 MotionRun MeasureGesture(const char* name,WORD arrow,RECT destination){
     bool focused=Focus(windows[0]);motionSamples.clear();motionStart=GetTickCount64();measuring=true;

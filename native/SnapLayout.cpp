@@ -47,12 +47,16 @@ std::optional<LONG> Boundary(LONG low,LONG high,bool atHigh,const std::vector<Sp
 }
 // A window sits in the layout when, on each axis, it touches an edge of the
 // work area (the far edge may stay free: a half with nothing beside it yet),
-// or meets tiles on both sides (the middle of three columns or rows).
+// or meets tiles on both sides (the middle of three columns or rows), or
+// meets a tile on one side while spanning the whole other axis (the second of
+// two columns, with the last one still free).
 bool Fits(const RECT& f,const RECT& work,const std::vector<RECT>& tiles,int tolerance){
     const bool l=Close(f.left,work.left,tolerance),r=Close(f.right,work.right,tolerance),
                t=Close(f.top,work.top,tolerance),b=Close(f.bottom,work.bottom,tolerance);
-    return (l||r||(Meets(f,0,tiles,tolerance)&&Meets(f,2,tiles,tolerance)))&&
-           (t||b||(Meets(f,1,tiles,tolerance)&&Meets(f,3,tiles,tolerance)));
+    const bool ml=Meets(f,0,tiles,tolerance),mr=Meets(f,2,tiles,tolerance),
+               mt=Meets(f,1,tiles,tolerance),mb=Meets(f,3,tiles,tolerance);
+    return (l||r||(ml&&mr)||((ml||mr)&&t&&b))&&
+           (t||b||(mt&&mb)||((mt||mb)&&l&&r));
 }
 bool Sizable(const RECT& frame,const RECT& work){return Width(frame)*8>=Width(work)&&Height(frame)*8>=Height(work);}
 }

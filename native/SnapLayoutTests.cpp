@@ -75,6 +75,12 @@ int wmain(int argc,wchar_t** argv){
     check("tiles_include_docked_and_fitted_windows",found==std::vector<std::size_t>({0,2,3}));
     const auto middle=snap::Tiles({RECT{0,0,500,300},RECT{0,300,500,550},RECT{0,550,500,800}},{},screen,tol);
     check("middle_row_between_tiles_is_a_tile",middle.size()==3);
+    // Two columns with the last third free: the second column is a tile, so
+    // a snap to the right fills only the free third.
+    const auto twoColumns=snap::Tiles({RECT{0,0,333,800},RECT{333,0,666,800}},{},screen,tol);
+    check("second_of_two_columns_is_a_tile",twoColumns.size()==2);
+    check("right_fills_after_two_tiled_columns",same(place(1,0,{RECT{0,0,333,800},RECT{333,0,666,800}}),RECT{666,0,1000,800}));
+    check("short_window_beside_a_column_is_not_a_tile",snap::Tiles({RECT{0,0,333,800},RECT{333,100,666,700}},{},screen,tol).size()==1);
     check("arranged_window_is_a_tile",snap::Tiles({RECT{100,100,600,700}},{true},screen,tol).size()==1);
     // Where a window sits.
     auto fit=[&](const RECT& f,const std::vector<RECT>& tiles){return snap::Locate(f,screen,tiles,tol);};

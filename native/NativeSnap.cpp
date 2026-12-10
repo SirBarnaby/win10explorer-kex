@@ -34,7 +34,7 @@ namespace {
 constexpr const wchar_t* kClass = patch::SnapWindowClass;
 constexpr wchar_t kTestClass[] = L"Win10NativePatch.NativeSnap.Test.v1";
 enum class Action { Left, Right, Up, Down };
-struct State { DWORD pid{};HANDLE marker{}; RECT last{}, beforeMaximize{}; int side{}, row{}; bool cell{}, maximized{}; };
+struct State { DWORD pid{};HANDLE marker{}; RECT last{}, beforeMaximize{}, work{}; int side{}, row{}; bool cell{}, maximized{}; };
 struct Bounds { RECT outer{}, frame{}, work{}, monitor{}; HMONITOR display{}; };
 struct Target {HWND window{};DWORD pid{};FILETIME created{};HANDLE marker{};};
 // assist: the gesture came while Snap Assist was open, and is meant for the
@@ -201,20 +201,43 @@ void PressEscape(){
     INPUT keys[2]{};for(auto& k:keys){k.type=INPUT_KEYBOARD;k.ki.wVk=VK_ESCAPE;}
     keys[1].ki.dwFlags=KEYEVENTF_KEYUP;SendInput(2,keys,sizeof(INPUT));
 }
-// The last window a gesture snapped, for a gesture that meets Snap Assist.
+// The last window a gesture snapped, for a gesture that meets Snap Assist,
+// and the window a gesture is snapping now: Apply pumps messages, so the next
+// gesture can arrive while Snap Assist opens beside a snap still in progress.
 HWND lastSnapped{};
 ULONGLONG lastSnappedAt{};
+HWND snapping{};
 constexpr UINT_PTR kAssistTimer=1;
-ULONGLONG assistDeadline{};
+ULONGLONG assistDeadline{},nextEscape{},assistClosedAt{};
 // Closes Snap Assist so the gesture reaches the window it was meant for. Esc
 // waits for the gesture's modifiers: Ctrl+Esc would open Start.
 bool CloseAssistFor(const Target& target){
     ULONGLONG deadline=GetTickCount64()+1500;
     while(!ModifiersReleased()){if(stopping||GetTickCount64()>deadline)return false;Pump();Idle(10);}
-    if(SnapAssist(GetForegroundWindow()))PressEscape();
-    deadline=GetTickCount64()+600;
-    while(SnapAssist(GetForegroundWindow())&&GetTickCount64()<deadline){Pump();Idle(5);}
-    if(GetForegroundWindow()!=target.window)SetForegroundWindow(target.window);
+    // Snap Assist opens in two steps (a staging window, then the picker): an
+    // Esc that lands in the first is lost, so it is repeated until the picker
+    // has stayed closed for a moment.
+    deadline=GetTickCount64()+1200;ULONGLONG nextEsc=0,closedAt=0;
+    while(!stopping&&GetTickCount64()<deadline){
+        const ULONGLONG now=GetTickCount64();
+        if(SnapAssist(GetForegroundWindow())){
+            closedAt=0;
+            if(now>=nextEsc){PressEscape();nextEsc=now+150;}
+        }else if(!closedAt)closedAt=now;
+        else if(now-closedAt>=200)break;
+        Pump();Idle(5);
+    }
+    if(GetForegroundWindow()!=target.window){
+        // Joining the current foreground thread's input for the call is the
+        // documented way for a background process to hand the focus back.
+        HWND current=GetForegroundWindow();
+        const DWORD self=GetCurrentThreadId(),other=current?GetWindowThreadProcessId(current,nullptr):0;
+        const bool joined=other&&other!=self&&AttachThreadInput(self,other,TRUE);
+        SetForegroundWindow(target.window);
+        if(joined)AttachThreadInput(self,other,FALSE);
+        const ULONGLONG until=GetTickCount64()+300;
+        while(GetForegroundWindow()!=target.window&&GetTickCount64()<until){Pump();Idle(5);}
+    }
     return InputReady(target);
 }
 bool WaitForRelease(const Target& target){
@@ -226,7 +249,11 @@ bool OnRequestedSide(const Bounds& b,int side){
     return side<0?abs(b.frame.left-b.work.left)<=3&&b.frame.right<b.work.right-3:
                   abs(b.frame.right-b.work.right)<=3&&b.frame.left>b.work.left+3;
 }
-bool NativeSide(const Target& target,int side){
+// ignored: set when Windows left the window exactly as it was. Windows does
+// that for some windows that sit flush on a side without its arranged state;
+// repeating the command does not change its mind.
+bool NativeSide(const Target& target,int side,bool* ignored=nullptr){
+    if(ignored)*ignored=false;
     if(!isWindowArranged)return false;
     for(int attempt=0;attempt<3;++attempt){
         Bounds b;if(!SameTarget(target)||!ReadBounds(target.window,b))return false;
@@ -249,16 +276,19 @@ bool NativeSide(const Target& target,int side){
             lastError=L"Windows did not accept the native snap command. The target may require administrator access.";return false;
         }
         RECT last=b.frame;bool beforeArranged=isWindowArranged(target.window)!=FALSE,beforeMaximized=IsZoomed(target.window)!=FALSE;unsigned stable=0;
+        bool anyChange=false;
         ULONGLONG deadline=GetTickCount64()+550;
         do{
             Pump();Bounds now;if(!SameTarget(target)||!ReadBounds(target.window,now))return false;
             bool currentArranged=isWindowArranged(target.window)!=FALSE,currentMaximized=IsZoomed(target.window)!=FALSE;
             if(currentArranged&&OnRequestedSide(now,side))return true;
             bool changed=!Near(now.frame,b.frame,0)||currentArranged!=beforeArranged||currentMaximized!=beforeMaximized;
+            anyChange=anyChange||changed;
             stable=changed&&Near(now.frame,last,0)?stable+1:0;last=now.frame;
             if(stable>=3&&!currentArranged&&!currentMaximized)break;
             Idle();
         }while(GetTickCount64()<deadline);
+        if(!anyChange&&!beforeArranged&&!beforeMaximized){if(ignored)*ignored=true;return false;}
     }
     Bounds b;return SameTarget(target)&&ReadBounds(target.window,b)&&isWindowArranged(target.window)&&
         OnRequestedSide(b,side);
@@ -490,17 +520,26 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
     // The layout as the other windows on this work area draw it now. The
     // isolated self-test runs on an empty layout.
     const int tolerance=ToleranceFor(h);
-    // Up and Down on a maximized window never look at the layout.
-    const bool skipLayout=test||(IsZoomed(h)&&(action==Action::Up||action==Action::Down));
+    bool vertical=action==Action::Up||action==Action::Down;
+    // Up and Down on a maximized window never look at the layout. The layout
+    // is read before Windows' own snap starts: read after it, the final move
+    // could land while Windows still settled a window coming from maximized
+    // (lab run 10 Dec 2026: two of three maximized-to-left snaps stayed on
+    // Windows' half).
+    const bool skipLayout=test||(IsZoomed(h)&&vertical);
     const std::vector<RECT> tiles=skipLayout?std::vector<RECT>{}:Frames(LayoutTiles(h,b,tolerance));
     snap::Fit fit=snap::Locate(b.frame,b.work,tiles,tolerance);
     auto found=states.find(h);
+    // A maximized window's frame can settle after the state was saved (an
+    // app that adjusts its caption once maximized): on the same work area it
+    // is still the same maximized window.
+    const bool sameFrame=found!=states.end()&&(Near(found->second.last,b.frame)||
+        (found->second.maximized&&IsZoomed(h)&&EqualRect(&found->second.work,&b.work)));
     if (found!=states.end() && (found->second.pid!=pid || (!test&&found->second.marker!=target.marker) ||
-        found->second.maximized!=!!IsZoomed(h) || !Near(found->second.last,b.frame))) {
+        found->second.maximized!=!!IsZoomed(h) || !sameFrame)) {
         states.erase(found); found=states.end();
     }
     if (found!=states.end() && !fit.cell) fit={found->second.side,found->second.row,found->second.cell};
-    bool vertical=action==Action::Up||action==Action::Down;
     bool restoreCorner=found!=states.end()&&found->second.maximized&&found->second.cell&&IsZoomed(h)&&action==Action::Down;
     RECT beforeMaximize=restoreCorner?found->second.beforeMaximize:RECT{};
     if (vertical&&IsZoomed(h)&&!restoreCorner) {
@@ -530,7 +569,17 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
         // as it is, without Windows' arranged state.
         const bool middle=!targetSide;
         const RECT column=b.frame;
-        if(!test&&!middle&&!NativeSide(target,targetSide))return false;
+        // When Windows ignores its own command for this window, it is placed
+        // the way a middle column is: where it belongs, without the arranged
+        // state, rather than not at all.
+        bool native=!test&&!middle;
+        if(native){
+            bool ignored=false;
+            if(!NativeSide(target,targetSide,&ignored)){
+                if(!ignored||!InputReady(target))return false;
+                native=false;
+            }
+        }
         if(!test&&!ReadBounds(h,b))return false;
         RECT destination=beforeMaximize;
         if(!restoreCorner){
@@ -540,13 +589,13 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
             const std::uint32_t share=test||decided?snap::DefaultShare:splitPreferences.Load(snap::DisplayIdentity(b.display));
             destination=snap::Place(b.work,targetSide,targetRow,tiles,tolerance,share,middle?&column:nullptr);
         }
-        if (!MoveFrame(h,destination,b,!test&&!middle)||(!test&&!middle&&!isWindowArranged(h))) return false;
+        if (!MoveFrame(h,destination,b,native)||(native&&!isWindowArranged(h))) return false;
         // Beside a window Windows did not arrange, Windows still sees free
         // space there and offers Snap Assist for it; that offer is closed.
         if(besideTile&&!vertical)*besideTile=snap::Meets(b.frame,targetSide>0?0:2,tiles,tolerance);
     }
     State& s=states[h];s.pid=pid;s.marker=target.marker;s.side=targetSide;s.row=targetRow;s.cell=!maximize||fit.cell;
-    s.maximized=maximize;s.beforeMaximize=maximize?beforeMaximize:RECT{};s.last=b.frame;
+    s.maximized=maximize;s.beforeMaximize=maximize?beforeMaximize:RECT{};s.last=b.frame;s.work=b.work;
     for (auto i=states.begin();i!=states.end();) {
         if (!IsWindow(i->first)) i=states.erase(i); else ++i;
     }
@@ -629,8 +678,11 @@ LRESULT CALLBACK WindowProc(HWND h, UINT message, WPARAM w, LPARAM l) {
             HWND foreground=GetForegroundWindow();
             // A gesture right after a side snap meets Snap Assist: it is for
             // the window that was just snapped.
-            const bool assist=SnapAssist(foreground)&&IsWindow(lastSnapped)&&GetTickCount64()-lastSnappedAt<15000;
-            if(assist)foreground=lastSnapped;
+            const bool assistOpen=SnapAssist(foreground);
+            const HWND owner=arranging&&IsWindow(snapping)?snapping:
+                IsWindow(lastSnapped)&&GetTickCount64()-lastSnappedAt<15000?lastSnapped:nullptr;
+            const bool assist=assistOpen&&owner;
+            if(assist)foreground=owner;
             Target target;if(CaptureTarget(foreground,target)){requests.push_back({target,action,assist});PostMessageW(h,WM_APP+1,0,0);}else MessageBeep(MB_ICONWARNING);
         }
         return 0;
@@ -641,22 +693,28 @@ LRESULT CALLBACK WindowProc(HWND h, UINT message, WPARAM w, LPARAM l) {
             if(!(next.assist?CloseAssistFor(next.target):InputReady(next.target)))MessageBeep(MB_ICONWARNING);
             else{
                 EndDrag();
-                FastTimer fast;bool besideTile=false;
+                FastTimer fast;bool besideTile=false;snapping=next.target.window;
                 if(!Apply(next.target.window,next.action,false,&next.target,&besideTile))MessageBeep(MB_ICONWARNING);
                 else{
                     lastSnapped=next.target.window;lastSnappedAt=GetTickCount64();
-                    if(besideTile){assistDeadline=lastSnappedAt+1500;SetTimer(h,kAssistTimer,25,nullptr);}
+                    if(besideTile){assistDeadline=lastSnappedAt+2000;nextEscape=assistClosedAt=0;SetTimer(h,kAssistTimer,25,nullptr);}
                 }
             }
-            arranging=false;
+            arranging=false;snapping=nullptr;
             if(!requests.empty())PostMessageW(h,WM_APP+1,0,0);
         }
         return 0;
     case WM_TIMER:
-        // Snap Assist opens a few hundred milliseconds after a side snap.
+        // Snap Assist opens a few hundred milliseconds after a side snap, in
+        // two steps (a staging window, then the picker); Esc in the first can
+        // be lost, so it is repeated until the picker is gone or time is up.
         if(w==kAssistTimer){
-            const bool expired=GetTickCount64()>assistDeadline,open=SnapAssist(GetForegroundWindow());
-            if(expired||(open&&ModifiersReleased())){KillTimer(h,kAssistTimer);if(!expired)PressEscape();}
+            // Once the picker has stayed closed for a moment the timer ends,
+            // so a Task View the user opens on purpose right after is left alone.
+            const ULONGLONG now=GetTickCount64();const bool open=SnapAssist(GetForegroundWindow());
+            if(open)assistClosedAt=0;else if(nextEscape&&!assistClosedAt)assistClosedAt=now;
+            if(now>assistDeadline||(assistClosedAt&&now-assistClosedAt>=350)){KillTimer(h,kAssistTimer);return 0;}
+            if(open&&ModifiersReleased()&&now>=nextEscape){PressEscape();nextEscape=now+150;}
         }
         return 0;
     case WM_CLOSE: return 0; // Not a stop request; see patch::SnapStopMessage.
