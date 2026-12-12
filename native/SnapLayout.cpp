@@ -28,11 +28,17 @@ struct Span {LONG start,end;};
 // The boundary of a slot at one end of [low, high]: the inner edge of the
 // span already in that slot, otherwise the end of the spans that run edge to
 // edge from the other end, so the slot fills the free space beside them.
-// Spans come topmost first; the first match wins.
-std::optional<LONG> Boundary(LONG low,LONG high,bool atHigh,const std::vector<Span>& spans,LONG minimum,int tolerance){
-    for(const auto& s:spans){
-        if(atHigh&&Close(s.end,high,tolerance)&&s.start>low+minimum&&high-s.start>=minimum)return s.start;
-        if(!atHigh&&Close(s.start,low,tolerance)&&s.end<high-minimum&&s.end-low>=minimum)return s.end;
+// With `met`, a span in the slot that no other span meets (a window left in a
+// corner, with a gap beside it) decides only when nothing is on the other
+// side. Spans come topmost first; the first match wins.
+std::optional<LONG> Boundary(LONG low,LONG high,bool atHigh,const std::vector<Span>& spans,LONG minimum,int tolerance,bool met){
+    const auto slot=std::find_if(spans.begin(),spans.end(),[&](const Span& s){
+        return atHigh?Close(s.end,high,tolerance)&&s.start>low+minimum&&high-s.start>=minimum
+                     :Close(s.start,low,tolerance)&&s.end<high-minimum&&s.end-low>=minimum;});
+    std::optional<LONG> own;
+    if(slot!=spans.end()){
+        own=atHigh?slot->start:slot->end;
+        if(!met||std::any_of(spans.begin(),spans.end(),[&](const Span& s){return Close(atHigh?s.end:s.start,*own,tolerance);}))return own;
     }
     const LONG start=atHigh?low:high;LONG edge=start;
     for(std::size_t step=0;step<spans.size();++step){
@@ -42,8 +48,7 @@ std::optional<LONG> Boundary(LONG low,LONG high,bool atHigh,const std::vector<Sp
         if(next==spans.end())break;
         edge=atHigh?next->end:next->start;
     }
-    if(edge!=start)return edge;
-    return std::nullopt;
+    return edge!=start?std::optional<LONG>(edge):own;
 }
 // A window sits in the layout when, on each axis, it touches an edge of the
 // work area (the far edge may stay free: a half with nothing beside it yet),
@@ -112,11 +117,20 @@ std::optional<LONG> Column(const RECT& work,bool right,const std::vector<RECT>& 
     // quarter counts, a small window pushed into a corner does not.
     std::vector<Span> spans;
     for(const auto& t:tiles)if(Height(t)*3>=Height(work))spans.push_back({t.left,t.right});
-    return Boundary(work.left,work.right,right,spans,Width(work)/8,tolerance);
+    return Boundary(work.left,work.right,right,spans,Width(work)/8,tolerance,true);
 }
 RECT Place(const RECT& work,int side,int row,const std::vector<RECT>& tiles,int tolerance,std::uint32_t leftShare,const RECT* column){
     RECT result=Tile(work,side>0,row,leftShare);
-    if(column){result.left=column->left;result.right=column->right;}
+    if(column){
+        result.left=column->left;result.right=column->right;
+        // A side column ends at the work area's edge and on the line it
+        // shares with a neighbour, when it is a few pixels off either.
+        if(side){
+            const auto inner=side>0?&RECT::left:&RECT::right,outer=side>0?&RECT::right:&RECT::left;
+            result.*outer=work.*outer;
+            for(const auto& t:tiles)if(Close(t.*outer,result.*inner,tolerance)){result.*inner=t.*outer;break;}
+        }
+    }
     else if(const auto boundary=Column(work,side>0,tiles,tolerance)){
         if(side>0)result.left=*boundary;else result.right=*boundary;
     }
@@ -128,7 +142,7 @@ RECT Place(const RECT& work,int side,int row,const std::vector<RECT>& tiles,int 
         const LONG shared=Overlap(t.left,t.right,result.left,result.right);
         if(shared>0&&shared*2>=std::min(Width(t),Width(result)))spans.push_back({t.top,t.bottom});
     }
-    if(const auto boundary=Boundary(work.top,work.bottom,row>0,spans,Height(work)/8,tolerance)){
+    if(const auto boundary=Boundary(work.top,work.bottom,row>0,spans,Height(work)/8,tolerance,false)){
         if(row>0)result.top=*boundary;else result.bottom=*boundary;
     }
     return result;

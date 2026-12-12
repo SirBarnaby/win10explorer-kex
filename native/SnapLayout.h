@@ -31,12 +31,14 @@ std::vector<std::size_t> Tiles(const std::vector<RECT>& frames,const std::vector
 struct Fit {int side{},row{};bool cell{};};
 Fit Locate(const RECT& frame,const RECT& work,const std::vector<RECT>& tiles,int tolerance);
 // The column boundary for a full-height snap to the left or right: the slot
-// of the tile already on that side, otherwise the end of the tiles that run
-// edge to edge from the other side (filling the free space next to them).
-// Empty when no tile decides it.
+// of the tile already on that side when a neighbour meets it, otherwise the
+// end of the tiles that run edge to edge from the other side (filling the
+// free space next to them), otherwise that lone slot. Empty when no tile
+// decides it.
 std::optional<LONG> Column(const RECT& work,bool right,const std::vector<RECT>& tiles,int tolerance);
 // The frame for a snap. side -1/1 snaps to that side (its column from
-// Column, else the saved share); side 0 keeps `column`'s left and right (a
+// Column, else the saved share), or keeps `column` when it is given (a window
+// already in that side's column); side 0 keeps `column`'s left and right (a
 // middle column). row -1/1 takes the top/bottom slot of that column by the
 // same rule, falling back to the middle.
 RECT Place(const RECT& work,int side,int row,const std::vector<RECT>& tiles,int tolerance,

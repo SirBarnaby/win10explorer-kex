@@ -58,6 +58,23 @@ int wmain(int argc,wchar_t** argv){
     check("right_takes_last_of_three_columns",same(place(1,0,three),RECT{666,0,1000,800}));
     check("left_takes_first_of_three_columns",same(place(-1,0,three),RECT{0,0,333,800}));
     check("left_fills_before_two_right_columns",same(place(-1,0,{RECT{333,0,666,800},RECT{666,0,1000,800}}),RECT{0,0,333,800}));
+    // A window left on the near side with a gap beside it does not set the
+    // column: the snap fills up to the window on the other side.
+    const std::vector<RECT> gap{RECT{0,0,333,800},RECT{666,0,1000,800}};
+    check("left_fills_to_right_window_over_a_gap",same(place(-1,0,gap),RECT{0,0,666,800}));
+    check("right_fills_to_left_window_over_a_gap",same(place(1,0,gap),RECT{333,0,1000,800}));
+    check("left_stops_at_right_window_under_a_wider_one",same(place(-1,0,{RECT{0,0,700,800},RECT{600,0,1000,800}}),RECT{0,0,600,800}));
+    check("left_keeps_a_column_its_neighbour_meets",same(place(-1,0,{RECT{0,0,333,800},RECT{333,0,500,800},RECT{666,0,1000,800}}),RECT{0,0,333,800}));
+    // The owner's desk, 12 Dec 2026: a floating Java window just inside the
+    // top left corner ended near the left third.
+    const RECT desk{66,0,1920,1080};
+    const std::vector<RECT> javaAndRightThird{RECT{73,0,659,393},RECT{1302,0,1920,1080}};
+    check("left_fills_past_a_floating_corner_window",snap::Tiles(javaAndRightThird,{false,true},desk,tol).size()==2&&
+        same(snap::Place(desk,-1,0,javaAndRightThird,tol,4828),RECT{66,0,1302,1080}));
+    // Up and Down stay in the window's own column beside such a gap.
+    const RECT filled{0,0,666,800},cell{0,0,333,400};
+    check("up_keeps_a_filled_column",same(snap::Place(screen,-1,-1,gap,tol,snap::DefaultShare,&filled),RECT{0,0,666,400}));
+    check("down_keeps_the_column_of_the_cell_below",same(snap::Place(screen,-1,1,{RECT{0,400,333,800},RECT{666,0,1000,800}},tol,snap::DefaultShare,&cell),RECT{0,400,333,800}));
     const RECT middleColumn{333,0,666,800};
     check("middle_column_splits_in_place",same(snap::Place(screen,0,-1,{three[0],three[2]},tol,snap::DefaultShare,&middleColumn),RECT{333,0,666,400}));
     // Three rows in the right column.

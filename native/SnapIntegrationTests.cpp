@@ -777,7 +777,7 @@ int wmain(int argc,wchar_t** argv){
         {
             const RECT twoThirdsLeft{work.left,work.top,twoThirds,work.bottom};
             ShowWindow(extra,SW_MINIMIZE);Pump(200);
-            const DWORD remembered=preferences.Load(display);
+            const DWORD kept=preferences.Load(display);
             Unsnapped(windows[1],RECT{twoThirds,work.top,work.right,work.bottom});
             Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
             const bool gestured=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
@@ -796,8 +796,21 @@ int wmain(int argc,wchar_t** argv){
             const bool swiped=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
             moving=Frame(windows[0]);WaitSettled(windows[0],moving,FALSE,1500);Pump(400);DismissSnapAssist();
             check("left_fills_up_to_arranged_right_third",sided&&swiped&&Same(Frame(windows[0]),twoThirdsLeft));
-            preferences.Save(display,remembered);
-            ShowWindow(extra,SW_RESTORE);Pump(200);
+            // The owner's desk: a floating window just inside the top left
+            // corner ended near the left third, and that set the column.
+            Unsnapped(extra,RECT{work.left+7,work.top,third-25,work.top+height*37/100});
+            Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
+            const bool swipedPast=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
+            moving=Frame(windows[0]);WaitSettled(windows[0],moving,FALSE,1500);Pump(400);DismissSnapAssist();
+            trace.push_back("left past corner window frame="+Rect(Frame(windows[0])));
+            check("left_fills_past_a_floating_corner_window",swipedPast&&Same(Frame(windows[0]),twoThirdsLeft));
+            // A window left on the left third, the middle third empty.
+            Unsnapped(extra,RECT{work.left,work.top,third,work.bottom});
+            Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
+            check("left_fills_past_a_window_on_the_left_third",Product(windows[0],L"left")&&Same(Frame(windows[0]),twoThirdsLeft));
+            check("up_keeps_the_filled_column",Product(windows[0],L"up")&&!IsZoomed(windows[0])&&Same(Frame(windows[0]),RECT{work.left,work.top,twoThirds,middleY}));
+            preferences.Save(display,kept);
+            Unsnapped(extra,RECT{work.left+400,work.top+200,work.left+1000,work.top+600});
         }
         // The gesture path: Snap Assist would offer the "free" left side.
         Unsnapped(windows[1],RECT{work.left+300,work.top+120,work.left+900,work.top+520});

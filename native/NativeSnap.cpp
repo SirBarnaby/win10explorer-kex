@@ -1033,6 +1033,9 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
     const bool skipLayout=test||(IsZoomed(h)&&vertical);
     const std::vector<RECT> tiles=skipLayout?std::vector<RECT>{}:Frames(LayoutTiles(h,b,tolerance));
     snap::Fit fit=snap::Locate(b.frame,b.work,tiles,tolerance);
+    // Up and Down keep the column a window sits in; a window that only
+    // remembers its side gets that side's column from the layout.
+    const bool ownColumn=vertical&&fit.cell;
     auto found=states.find(h);
     // A maximized window's frame can settle after the state was saved (an
     // app that adjusts its caption once maximized): on the same work area it
@@ -1089,9 +1092,9 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
         if(!restoreCorner){
             // A tile's column wins over the remembered split, so the registry
             // is read only when nothing on screen decides the column.
-            const bool decided=middle||snap::Column(b.work,targetSide>0,tiles,tolerance).has_value();
+            const bool decided=ownColumn||middle||snap::Column(b.work,targetSide>0,tiles,tolerance).has_value();
             const std::uint32_t share=test||decided?snap::DefaultShare:splitPreferences.Load(snap::DisplayIdentity(b.display));
-            destination=snap::Place(b.work,targetSide,targetRow,tiles,tolerance,share,middle?&column:nullptr);
+            destination=snap::Place(b.work,targetSide,targetRow,tiles,tolerance,share,ownColumn||middle?&column:nullptr);
             if(!test)NoteSnap(h,action,b.work,tiles,decided,share,destination);
         }
         if (!MoveFrame(h,destination,b,native)||(native&&!isWindowArranged(h))) return false;
