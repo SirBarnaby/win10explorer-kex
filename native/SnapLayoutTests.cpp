@@ -119,6 +119,11 @@ int wmain(int argc,wchar_t** argv){
     check("only_grabbed_edges_get_bars",!IsRectEmpty(&oneLine.line[1])&&IsRectEmpty(&oneLine.line[0]));
     check("edges_at_pointer",snap::EdgesAt(bottomRight,POINT{800,403},8)==snap::TopEdge&&snap::EdgesAt(bottomRight,POINT{597,402},8)==(snap::TopEdge|snap::LeftEdge)&&
         snap::EdgesAt(bottomRight,POINT{800,600},8)==0&&snap::EdgesAt(bottomRight,POINT{800,380},8)==0);
+    check("hit_codes_size_their_edges",snap::EdgesForHit(12)==snap::TopEdge&&snap::EdgesForHit(15)==snap::BottomEdge&&
+        snap::EdgesForHit(17)==(snap::BottomEdge|snap::RightEdge)&&snap::EdgesForHit(2)==0&&snap::EdgesForHit(1)==0);
+    check("caption_under_row_line_grabs_it",snap::GrabsRowLine(bottomRight,POINT{800,405},{topRight},8,3)&&
+        !snap::GrabsRowLine(bottomRight,POINT{800,420},{topRight},8,3)&&!snap::GrabsRowLine(bottomRight,POINT{800,405},{},8,3)&&
+        !snap::GrabsRowLine(bottomRight,POINT{800,395},{topRight},8,3));
     check("motion_still_edge_move",snap::Classify(topRight,topRight)==snap::Motion::Still&&
         snap::Classify(bottomRight,RECT{600,120,1000,800})==snap::Motion::Edge&&snap::Classify(bottomRight,RECT{580,400,980,780})==snap::Motion::Move);
     check("motion_one_pixel_nudge_is_still_an_edge_drag",snap::Classify(bottomRight,RECT{601,90,1000,799})==snap::Motion::Edge);

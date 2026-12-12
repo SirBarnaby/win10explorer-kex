@@ -21,6 +21,7 @@
 - Touchpad snapping: Up or Down right after a side snap works the first time. Windows' window picker used to take the swipe; now the swipe closes it and moves the window that was just snapped.
 - Touchpad snapping: the bar between a top and a bottom window (and between windows Windows did not snap) looks and moves like Windows' own: a faint dark strip when you rest the pointer on the edge, a black bar with a grip while you drag, the space left behind darkened, and on release the other window jumps to the new edge under a short grey flash.
 - Touchpad snapping: dragging the line between two windows stops where the other window reaches its smallest size, as Windows' own divider does, so a long drag no longer leaves the windows overlapping (a folder window cannot get shorter than its Ribbon and address bar). The grip on the bar now matches Windows' exactly.
+- Touchpad snapping: grabbing the line between a top and a bottom window always resizes both, as anywhere on Windows' own divider. A grab a few pixels under the line used to catch the lower window's title bar, so Windows moved that window off its place (it came loose and got shorter) instead of resizing.
 - Touchpad snapping: a long drag of the bar between a top and a bottom window no longer loses track. A slow window such as a busy folder can still be catching up when you let go; the other window now keeps following until it has settled.
 
 ## 0.1.1 (15 November 2026)

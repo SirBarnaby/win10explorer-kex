@@ -211,6 +211,19 @@ unsigned EdgesAt(const RECT& frame,POINT point,LONG reach){
     if(across&&std::abs(point.y-frame.bottom)<=reach)edges|=BottomEdge;
     return edges;
 }
+unsigned EdgesForHit(int hit){
+    switch(hit){
+    case 10:return LeftEdge;case 11:return RightEdge;case 12:return TopEdge;
+    case 13:return TopEdge|LeftEdge;case 14:return TopEdge|RightEdge;
+    case 15:return BottomEdge;case 16:return BottomEdge|LeftEdge;case 17:return BottomEdge|RightEdge;
+    default:return 0;
+    }
+}
+bool GrabsRowLine(const RECT& frame,POINT point,const std::vector<RECT>& others,LONG reach,int tolerance){
+    if(point.x<frame.left||point.x>=frame.right||point.y<frame.top||point.y>frame.top+reach)return false;
+    return std::any_of(others.begin(),others.end(),[&](const RECT& o){
+        return Close(o.bottom,frame.top,tolerance)&&point.x>=o.left&&point.x<o.right;});
+}
 std::optional<std::uint32_t> SharedSplit(const RECT& left,const RECT& right,const RECT& work){
     const auto width=static_cast<std::int64_t>(work.right)-work.left;
     if(width<=1||work.bottom<=work.top||left.left!=work.left||right.right!=work.right||

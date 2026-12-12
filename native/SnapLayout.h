@@ -79,6 +79,13 @@ void AddBars(Bars& bars,const RECT& dragged,const RECT& other,const Link& link,L
 // The edges of `frame` within `reach` of `point`: the edges a press there
 // grabs.
 unsigned EdgesAt(const RECT& frame,POINT point,LONG reach);
+// The edges a WM_NCHITTEST code sizes (HTLEFT..HTBOTTOMRIGHT); 0 for anything else.
+unsigned EdgesForHit(int hit);
+// Whether `point` lies on the caption just under a shared row line: within
+// `reach` below the frame's top, where another frame's bottom meets it.
+// Windows' own divider is a 16 px band that resizes anywhere on it; under a
+// row line half of that band is the lower window's caption.
+bool GrabsRowLine(const RECT& frame,POINT point,const std::vector<RECT>& others,LONG reach,int tolerance);
 // Does a tile's opposite edge meet this edge of the frame? edge: 0 left,
 // 1 top, 2 right, 3 bottom.
 bool Meets(const RECT& frame,int edge,const std::vector<RECT>& tiles,int tolerance);

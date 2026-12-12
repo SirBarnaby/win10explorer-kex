@@ -404,6 +404,39 @@ bool NativePair(bool arranged,const Bounds& b,const Tile& t,const snap::Link& li
     return arranged&&t.arranged&&!link.edge[1]&&!link.edge[3]&&
         snap::Locate(b.frame,b.work,{},tolerance).row==0&&snap::Locate(t.bounds.frame,b.work,{},tolerance).row==0;
 }
+std::string RectJson(const RECT& r);
+// Drag diary: every divider drag as a few lines in
+// %LOCALAPPDATA%\Win10NativePatch\snap-drags.log (kept under 512 KB), so a
+// drag that went wrong on a real desk can be read back. Written once per drag.
+constexpr UINT_PTR kLateTimer=5;
+std::string diary;
+std::vector<HWND> lateWindows;
+ULONGLONG diaryStart{};
+std::string Hex(HWND h){char text[24]{};snprintf(text,sizeof(text),"%llx",static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)));return text;}
+std::string Since(){return "+"+std::to_string(GetTickCount64()-diaryStart);}
+RECT FrameNow(HWND h){RECT r{};DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r));return r;}
+void Note(const std::string& line){if(diary.size()<64*1024)diary+=line+"\n";}
+void FlushDiary(){
+    if(diary.empty())return;
+    wchar_t local[MAX_PATH]{};
+    if(const DWORD length=GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH);length&&length<MAX_PATH-40){
+        const std::wstring dir=std::wstring(local)+L"\\Win10NativePatch";CreateDirectoryW(dir.c_str(),nullptr);
+        const std::wstring path=dir+L"\\snap-drags.log";
+        WIN32_FILE_ATTRIBUTE_DATA info{};
+        const bool full=GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info)&&(info.nFileSizeHigh||info.nFileSizeLow>512*1024);
+        HANDLE file=CreateFileW(path.c_str(),full?GENERIC_WRITE:FILE_APPEND_DATA,FILE_SHARE_READ,nullptr,full?CREATE_ALWAYS:OPEN_ALWAYS,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if(file!=INVALID_HANDLE_VALUE){DWORD written{};WriteFile(file,diary.data(),static_cast<DWORD>(diary.size()),&written,nullptr);CloseHandle(file);}
+    }
+    diary.clear();
+}
+// A second look a second after the drag ended: whether anything moved the
+// windows afterwards.
+void LateTick(){
+    if(mainWindow)KillTimer(mainWindow,kLateTimer);
+    std::string line="late "+Since();
+    for(HWND h:lateWindows)line+=" "+Hex(h)+"="+(IsWindow(h)?RectJson(FrameNow(h)):std::string("gone"));
+    lateWindows.clear();Note(line);FlushDiary();
+}
 struct Follower {HWND window{};snap::Link link;RECT frame{},margin{},placed{};SIZE minimum{};bool native{};};
 // held: the frame last sent to hold the dragged window at a neighbour's minimum.
 struct Drag {HWND window{};Bounds bounds;std::vector<Follower> followers;HWINEVENTHOOK moves{};LONG thickness{};RECT last{},margin{},held{};
@@ -414,6 +447,13 @@ ULONGLONG dimStart{};
 void EndDrag(){
     HideBars();
     if(mainWindow)KillTimer(mainWindow,kSettleTimer);
+    if(drag&&drag->sizing){
+        std::string line="end "+Since()+" "+Hex(drag->window)+"="+RectJson(FrameNow(drag->window));
+        lateWindows={drag->window};
+        for(const auto& f:drag->followers){line+=" "+Hex(f.window)+"="+RectJson(FrameNow(f.window));lateWindows.push_back(f.window);}
+        Note(line);
+        if(mainWindow)SetTimer(mainWindow,kLateTimer,1000,nullptr);
+    }else if(drag)diary.clear();
     if(drag&&drag->moves)UnhookWinEvent(drag->moves);
     drag.reset();
 }
@@ -429,9 +469,9 @@ bool ReadDrag(Drag& d){
     const RECT f{outer.left+d.margin.left,outer.top+d.margin.top,outer.right-d.margin.right,outer.bottom-d.margin.bottom};
     switch(snap::Classify(d.bounds.frame,f)){
     case snap::Motion::Edge:
-        if(!EqualRect(&f,&d.last))d.stillSince=GetTickCount64();
+        if(!EqualRect(&f,&d.last)){d.stillSince=GetTickCount64();Note("step "+Since()+" "+RectJson(f));}
         d.last=f;d.sizing=true;return true;
-    case snap::Motion::Move:return d.sizing;
+    case snap::Motion::Move:Note("odd "+Since()+" "+RectJson(f));return d.sizing;
     default:return true;
     }
 }
@@ -466,7 +506,7 @@ void PlaceFollower(Follower& f,const RECT& dragged){
     if(RECT current{};SUCCEEDED(DwmGetWindowAttribute(f.window,DWMWA_EXTENDED_FRAME_BOUNDS,&current,sizeof(current)))&&EqualRect(&current,&target)){f.placed=target;return;}
     const RECT out=Outer(target,f.margin);
     SetWindowPos(f.window,nullptr,out.left,out.top,Width(out),Height(out),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
-    f.placed=target;
+    f.placed=target;Note("place "+Since()+" "+Hex(f.window)+" "+RectJson(target));
 }
 // After the release: the neighbours follow each step of a window still
 // catching up, and a window dragged past a neighbour's minimum goes back to
@@ -477,7 +517,7 @@ void Catch(Drag& d,bool natives){
     if(EqualRect(&at,&d.last)||EqualRect(&at,&d.held))return;
     const RECT out=Outer(at,d.margin);
     SetWindowPos(d.window,nullptr,out.left,out.top,Width(out),Height(out),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
-    d.held=at;
+    d.held=at;Note("hold "+Since()+" "+RectJson(at));
 }
 void TrackDrag(Drag& d){
     if(!ReadDrag(d)){EndDrag();return;}
@@ -486,6 +526,13 @@ void TrackDrag(Drag& d){
 }
 void CALLBACK DragMoved(HWINEVENTHOOK,DWORD,HWND h,LONG object,LONG child,DWORD,DWORD){
     if(drag&&h==drag->window&&object==OBJID_WINDOW&&child==CHILDID_SELF)TrackDrag(*drag);
+}
+// A caption press turned into a top-edge resize (see BeginDrag).
+struct Regrab {HWND window{};ULONGLONG until{};};
+Regrab regrab;
+LRESULT HitAt(HWND h,POINT p){
+    DWORD_PTR hit{};
+    return SendMessageTimeoutW(h,WM_NCHITTEST,0,MAKELPARAM(p.x,p.y),SMTO_ABORTIFHUNG,100,&hit)?static_cast<LRESULT>(hit):HTNOWHERE;
 }
 // The edge of a window in the layout is being dragged: find the tiles on its
 // inner lines and track its frame until the drag ends.
@@ -500,7 +547,22 @@ void BeginDrag(HWND window){
     if(!arranged&&!snap::Locate(b.frame,b.work,Frames(tiles),tolerance).cell)return;
     Drag d;d.window=window;d.bounds=b;d.last=b.frame;d.margin=Margin(b);d.thickness=DividerThickness(window);
     POINT pointer{};GetCursorPos(&pointer);
-    d.edges=snap::EdgesAt(b.frame,pointer,d.thickness);
+    // What the press grabbed, as the window answers it: a border sizes those
+    // edges; the caption or the client area moves the window, which no
+    // neighbour follows. A caption grab just under a shared row line is a
+    // grab of the divider (see snap::GrabsRowLine): the move is cancelled and
+    // Windows sizes the top edge instead.
+    const LRESULT hit=regrab.window==window&&GetTickCount64()<regrab.until?HTTOP:HitAt(window,pointer);
+    regrab={};
+    d.edges=hit==HTNOWHERE?snap::EdgesAt(b.frame,pointer,d.thickness):snap::EdgesForHit(static_cast<int>(hit));
+    if(!d.edges){
+        if(hit==HTCAPTION&&snap::GrabsRowLine(b.frame,pointer,Frames(tiles),d.thickness/2,tolerance)){
+            regrab={window,GetTickCount64()+1000};
+            DWORD_PTR ignored{};SendMessageTimeoutW(window,WM_CANCELMODE,0,0,SMTO_ABORTIFHUNG,100,&ignored);
+            PostMessageW(window,WM_SYSCOMMAND,SC_SIZE|WMSZ_TOP,MAKELPARAM(pointer.x,pointer.y));
+        }
+        return;
+    }
     for(const auto& t:tiles){
         const snap::Link link=snap::Linked(b.frame,t.bounds.frame,b.work,tolerance);
         if(!link.Any())continue;
@@ -522,6 +584,16 @@ void BeginDrag(HWND window){
         d.moves=SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE,nullptr,DragMoved,pid,thread,WINEVENT_OUTOFCONTEXT);
         if(!d.moves)return;
     }
+    if(!diary.empty())LateTick(); // The last drag's second look comes early.
+    diaryStart=GetTickCount64();
+    std::string line="press "+Hex(window)+" "+RectJson(b.frame)+" arranged="+std::to_string(arranged)+" hit="+std::to_string(hit)+
+        " edges="+std::to_string(d.edges)+" pointer="+std::to_string(pointer.x)+","+std::to_string(pointer.y);
+    for(const auto& f:d.followers){
+        std::string members;
+        for(LONG RECT::* m:f.link.edge)members+=m==&RECT::left?'l':m==&RECT::top?'t':m==&RECT::right?'r':m==&RECT::bottom?'b':'-';
+        line+="\n  follow "+Hex(f.window)+" "+RectJson(f.frame)+" link="+members+" min="+std::to_string(f.minimum.cx)+","+std::to_string(f.minimum.cy)+(f.native?" native":"");
+    }
+    Note(line);
     drag=std::move(d);
     // Windows shows its bar at the press, before anything moves.
     DrawDrag(*drag);
@@ -556,6 +628,7 @@ void FinishDrag(HWND window){
     if(!drag||drag->window!=window)return;
     HideBars();
     if(!ReadDrag(*drag)||!drag->sizing){EndDrag();return;}
+    Note("release "+Since()+" "+RectJson(drag->last));
     Catch(*drag,true);
     ShowDims(*drag);
     if(!drag->moves){SaveSplit(*drag);EndDrag();return;}
@@ -895,10 +968,12 @@ LRESULT CALLBACK WindowProc(HWND h, UINT message, WPARAM w, LPARAM l) {
         else if(w==kHoverTimer)HoverTick();
         else if(w==kDimTimer)DimTick();
         else if(w==kSettleTimer)SettleTick();
+        else if(w==kLateTimer)LateTick();
         return 0;
     case WM_CLOSE: return 0; // Not a stop request; see patch::SnapStopMessage.
     case WM_DESTROY: stopping=true;requests.clear();EndDrag();
-        for(UINT_PTR timer:{kAssistTimer,kHoverTimer,kDimTimer})KillTimer(h,timer);
+        for(UINT_PTR timer:{kAssistTimer,kHoverTimer,kDimTimer,kLateTimer})KillTimer(h,timer);
+        FlushDiary();
         DestroyOverlays();
         UnregisterKeys(h);PostQuitMessage(0);return 0;
     case WM_DISPLAYCHANGE: states.clear();EndDrag();return 0;

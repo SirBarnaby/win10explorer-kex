@@ -390,6 +390,65 @@ void StudyDrag(Study& study,const std::string& name,POINT from,POINT to,int step
 // stacks it in the right column with the product.
 // The top window snaps up beside the bottom window where that one still is,
 // so after a drag moved the row line it takes a second round to meet at half.
+// Reliability sweep of the row line between two stacked windows, as hands
+// grab it: on the line and a few pixels under it (the lower window's caption,
+// where Windows' own 16 px divider band still resizes), with either window in
+// front, up and down. After every drag the outer edges must not have moved,
+// the windows must meet, and the line must have followed the pointer.
+struct Sweep {int total{},outer{},meet{},follow{};};
+bool Stacked(){
+    const RECT a=Frame(windows[0]),b=Frame(windows[1]);
+    return Near(a.top,work.top)&&Near(b.bottom,work.bottom)&&Near(a.bottom,b.top)&&Near(a.left,b.left)&&Near(a.right,work.right)&&Near(b.right,work.right);
+}
+bool StudyStack();
+Sweep RowGrabSweep(){
+    Sweep sweep;
+    const long height=work.bottom-work.top,distance=height/10;
+    for(int front=0;front<2;++front)for(const long offset:{0L,2L,4L,6L,8L})for(const long direction:{-1L,1L}){
+        ++sweep.total;
+        if(!Stacked()&&!StudyStack()){trace.push_back("sweep: stack failed");continue;}
+        const RECT bottom=Frame(windows[1]);
+        const long x=(bottom.left+bottom.right)/2,line=bottom.top,wanted=line+direction*distance;
+        if(!Focus(windows[front])){trace.push_back("sweep: focus failed");continue;}
+        std::atomic<bool> done=false;LRESULT part{};HWND hit{};
+        std::thread input([&]{
+            MovePointer(x,line+offset);Sleep(250);
+            hit=WindowFromPoint(POINT{x,line+offset});DWORD_PTR answer{};
+            SendMessageTimeoutW(GetAncestor(hit,GA_ROOT),WM_NCHITTEST,0,MAKELPARAM(x,line+offset),SMTO_ABORTIFHUNG,150,&answer);part=static_cast<LRESULT>(answer);
+            Mouse(MOUSEEVENTF_LEFTDOWN);Sleep(60);
+            for(int step=1;step<=12;++step){MovePointer(x,line+offset+direction*distance*step/12);Sleep(16);}
+            Sleep(120);Mouse(MOUSEEVENTF_LEFTUP);done=true;
+        });
+        WaitUntil([&]{return done.load();},8000);input.join();
+        WaitUntil([]{return Stacked();},9000);Pump(300);
+        const RECT a=Frame(windows[0]),b=Frame(windows[1]);
+        const bool outer=Near(a.top,work.top)&&Near(b.bottom,work.bottom),meet=Near(a.bottom,b.top)&&Near(a.left,b.left),
+                   follow=std::abs(b.top-wanted)<=12;
+        sweep.outer+=outer;sweep.meet+=meet;sweep.follow+=follow;
+        trace.push_back("sweep front="+std::to_string(front)+" offset="+std::to_string(offset)+" dir="+std::to_string(direction)+
+            " hit="+std::to_string(GetAncestor(hit,GA_ROOT)==windows[0]?0:GetAncestor(hit,GA_ROOT)==windows[1]?1:-1)+" part="+std::to_string(part)+
+            " top="+Rect(a)+" bottom="+Rect(b)+" wanted="+std::to_string(wanted)+(outer&&meet&&follow?" ok":" FAIL"));
+    }
+    return sweep;
+}
+// Snapping sweep: the stack and the halves, rebuilt from each other several
+// times with the product's own commands; every arrangement must land.
+std::pair<int,int> SnapSweep(){
+    int total=0,good=0;
+    const long middle=work.left+(work.right-work.left)/2;
+    for(int round=0;round<5;++round){
+        ++total;
+        const bool stack=Product(windows[0],L"right")&&Product(windows[0],L"up")&&Product(windows[1],L"right")&&Product(windows[1],L"down")&&Stacked();
+        good+=stack;
+        ++total;
+        const bool halves=Product(windows[0],L"left")&&Product(windows[1],L"right")&&
+            Same(Frame(windows[0]),RECT{work.left,work.top,middle,work.bottom})&&Same(Frame(windows[1]),RECT{middle,work.top,work.right,work.bottom});
+        good+=halves;
+        if(!stack||!halves)trace.push_back("snap sweep round="+std::to_string(round)+" stack="+std::to_string(stack)+" halves="+std::to_string(halves)+
+            " a="+Rect(Frame(windows[0]))+" b="+Rect(Frame(windows[1])));
+    }
+    return {good,total};
+}
 bool StudyStack(){
     for(int round=0;round<2;++round){
         if(!(Product(windows[0],L"right")&&Product(windows[0],L"up")&&Product(windows[1],L"right")&&Product(windows[1],L"down")))return false;
@@ -623,6 +682,24 @@ int wmain(int argc,wchar_t** argv){
         check("long_slow_row_drag_keeps_window_above_on_edge",slow.delivered&&RowsMeet());
         const RowDrag fast=StudyStack()?DragTopEdge(windows[1],work.bottom-height/8,6,5):RowDrag{};
         check("long_fast_row_drag_keeps_window_above_on_edge",fast.delivered&&RowsMeet());
+    }
+    // Reliability sweeps, both runs.
+    {
+        const Sweep grab=RowGrabSweep();
+        trace.push_back("row grab sweep total="+std::to_string(grab.total)+" outer="+std::to_string(grab.outer)+" meet="+std::to_string(grab.meet)+" follow="+std::to_string(grab.follow));
+        check("row_grab_sweep_outer_edges_stay",grab.total==20&&grab.outer==grab.total);
+        check("row_grab_sweep_windows_meet",grab.total==20&&grab.meet==grab.total);
+        check("row_grab_sweep_line_follows_pointer",grab.total==20&&grab.follow==grab.total);
+        const auto [good,total]=SnapSweep();
+        trace.push_back("snap sweep "+std::to_string(good)+"/"+std::to_string(total));
+        check("snap_sweep_every_arrangement_lands",good==total);
+    }
+    // The receiver's drag diary, beside the results.
+    {
+        wchar_t local[MAX_PATH]{};GetEnvironmentVariableW(L"LOCALAPPDATA",local,MAX_PATH);
+        std::wstring dir=argv[1];const auto slash=dir.find_last_of(L"\\/");dir=slash==std::wstring::npos?std::wstring(L"."):dir.substr(0,slash);
+        Sleep(1200);
+        CopyFileW((std::wstring(local)+L"\\Win10NativePatch\\snap-drags.log").c_str(),(dir+(externalFrames?L"\\snap-drags-explorer.log":L"\\snap-drags.log")).c_str(),FALSE);
     }
     if(externalFrames&&!stock)check("real_explorer_headers_survive_snap_and_divider_changes",HeaderVisible(windows[0])&&HeaderVisible(windows[1]));
     RECT afterLeft=Frame(windows[0]),afterRight=Frame(windows[1]);
