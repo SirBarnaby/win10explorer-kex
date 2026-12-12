@@ -984,7 +984,6 @@ bool MoveFrame(HWND h, RECT wanted, Bounds& actual,bool keepArranged=false) {
     lastError=L"The application did not accept the requested window position.";
     return false;
 }
-// besideTile: set when a side snap ended next to a tile (see WM_TIMER).
 // Snap diary: what a side snap saw and chose, beside the drag diary, so a
 // snap that lands in the wrong place on a real desk can be read back. Every
 // window on the work area is listed, with whether the layout counted it.
@@ -1010,6 +1009,7 @@ void NoteSnap(HWND h,Action action,const RECT& work,const std::vector<RECT>& til
     },reinterpret_cast<LPARAM>(&scan));
     Note(line);FlushDiary();
 }
+// besideTile: set when a side snap ended next to a tile (see WM_TIMER).
 bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr,bool* besideTile=nullptr) {
     lastError.clear();
     Target target;
@@ -1089,15 +1089,19 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
         }
         if(!test&&!ReadBounds(h,b))return false;
         RECT destination=beforeMaximize;
+        bool decided=true;std::uint32_t share=snap::DefaultShare;
         if(!restoreCorner){
             // A tile's column wins over the remembered split, so the registry
             // is read only when nothing on screen decides the column.
-            const bool decided=ownColumn||middle||snap::Column(b.work,targetSide>0,tiles,tolerance).has_value();
-            const std::uint32_t share=test||decided?snap::DefaultShare:splitPreferences.Load(snap::DisplayIdentity(b.display));
+            decided=ownColumn||middle||snap::Column(b.work,targetSide>0,tiles,tolerance).has_value();
+            if(!test&&!decided)share=splitPreferences.Load(snap::DisplayIdentity(b.display));
             destination=snap::Place(b.work,targetSide,targetRow,tiles,tolerance,share,ownColumn||middle?&column:nullptr);
-            if(!test)NoteSnap(h,action,b.work,tiles,decided,share,destination);
         }
-        if (!MoveFrame(h,destination,b,native)||(native&&!isWindowArranged(h))) return false;
+        const bool landed=MoveFrame(h,destination,b,native)&&(!native||isWindowArranged(h));
+        // Noted once the window is there: before, the note would hold it on
+        // Windows' half.
+        if(!test&&!restoreCorner)NoteSnap(h,action,b.work,tiles,decided,share,destination);
+        if(!landed)return false;
         // Beside a window Windows did not arrange, Windows still sees free
         // space there and offers Snap Assist for it; that offer is closed.
         if(besideTile&&!vertical)*besideTile=snap::Meets(b.frame,targetSide>0?0:2,tiles,tolerance);

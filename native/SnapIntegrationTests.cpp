@@ -825,8 +825,10 @@ int wmain(int argc,wchar_t** argv){
         Unsnapped(windows[0],RECT{work.left+200,work.top+100,work.left+800,work.top+500});
         bool sided=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
         const bool assistOpened=WaitUntil([]{return SnapAssistShown();},1200);
-        RECT beforeUp=Frame(windows[0]);
-        bool upSent=SendGestureKeys(VK_UP);WaitSettled(windows[0],beforeUp,FALSE,1500);Pump(300);
+        bool upSent=SendGestureKeys(VK_UP);
+        // The side snap's own last step can still come after beforeUp was read:
+        // wait for the corner, not for the first change.
+        WaitUntil([&]{return Near(Frame(windows[0]).bottom,middleY);},2500);Pump(300);
         trace.push_back("up through assist opened="+std::to_string(assistOpened)+" frame="+Rect(Frame(windows[0])));
         check("up_right_after_side_snap_selects_top_corner",sided&&upSent&&!IsZoomed(windows[0])&&
             Near(Frame(windows[0]).left,work.left)&&Near(Frame(windows[0]).top,work.top)&&Near(Frame(windows[0]).bottom,middleY));
