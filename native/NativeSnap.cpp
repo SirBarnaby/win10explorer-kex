@@ -755,6 +755,31 @@ bool MoveFrame(HWND h, RECT wanted, Bounds& actual,bool keepArranged=false) {
     return false;
 }
 // besideTile: set when a side snap ended next to a tile (see WM_TIMER).
+// Snap diary: what a side snap saw and chose, beside the drag diary, so a
+// snap that lands in the wrong place on a real desk can be read back. Every
+// window on the work area is listed, with whether the layout counted it.
+void NoteSnap(HWND h,Action action,const RECT& work,const std::vector<RECT>& tiles,bool decided,std::uint32_t share,const RECT& destination){
+    if(drag)return; // Never mixed into a drag's record.
+    if(!diary.empty())LateTick();
+    diaryStart=GetTickCount64();
+    const char* names[]={"left","right","up","down"};
+    std::string line="snap "+std::string(names[static_cast<int>(action)])+" "+Hex(h)+" work="+RectJson(work)+
+        " column="+(decided?"tiles":"share "+std::to_string(share))+" to="+RectJson(destination);
+    struct Scan{HWND self;HMONITOR monitor;std::string* line;const std::vector<RECT>* tiles;int count;}scan{h,MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&line,&tiles,0};
+    EnumWindows([](HWND w,LPARAM value)->BOOL{
+        auto& s=*reinterpret_cast<Scan*>(value);
+        if(w==s.self||!IsWindowVisible(w)||IsIconic(w)||Cloaked(w)||MonitorFromWindow(w,MONITOR_DEFAULTTONULL)!=s.monitor)return TRUE;
+        if(++s.count>16)return FALSE;
+        const RECT f=FrameNow(w);
+        if(f.right-f.left<=0||f.bottom-f.top<=0)return TRUE;
+        char type[64]{};GetClassNameA(w,type,sizeof(type));
+        const bool counted=std::any_of(s.tiles->begin(),s.tiles->end(),[&](const RECT& t){return EqualRect(&t,&f)!=FALSE;});
+        *s.line+="\n  window "+Hex(w)+" "+type+" "+RectJson(f)+(IsZoomed(w)?" maximized":"")+(Arrangeable(w)?"":" not-arrangeable")+
+            (isWindowArranged&&isWindowArranged(w)?" arranged":"")+(counted?" tile":"");
+        return TRUE;
+    },reinterpret_cast<LPARAM>(&scan));
+    Note(line);FlushDiary();
+}
 bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr,bool* besideTile=nullptr) {
     lastError.clear();
     Target target;
@@ -837,6 +862,7 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
             const bool decided=middle||snap::Column(b.work,targetSide>0,tiles,tolerance).has_value();
             const std::uint32_t share=test||decided?snap::DefaultShare:splitPreferences.Load(snap::DisplayIdentity(b.display));
             destination=snap::Place(b.work,targetSide,targetRow,tiles,tolerance,share,middle?&column:nullptr);
+            if(!test)NoteSnap(h,action,b.work,tiles,decided,share,destination);
         }
         if (!MoveFrame(h,destination,b,native)||(native&&!isWindowArranged(h))) return false;
         // Beside a window Windows did not arrange, Windows still sees free

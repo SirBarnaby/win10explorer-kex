@@ -628,6 +628,36 @@ int wmain(int argc,wchar_t** argv){
         bool opened=Unsnapped(windows[0],RECT{work.left,work.top,forty,work.bottom});
         check("right_fills_beside_window_that_opened_on_the_left",opened&&Product(windows[1],L"right")&&arranged(windows[1])&&
             Same(Frame(windows[1]),RECT{Frame(windows[0]).right,work.top,work.right,work.bottom}));
+        // A window on the right third, then a new window snapped left: it
+        // takes the two thirds up to that window, whatever split is
+        // remembered, whether the new window floats or is maximized, and
+        // whether Windows arranged the right one or not (owner, 12 Dec 2026:
+        // it went to the left third and left the middle third empty).
+        {
+            const RECT twoThirdsLeft{work.left,work.top,twoThirds,work.bottom};
+            ShowWindow(extra,SW_MINIMIZE);Pump(200);
+            const DWORD remembered=preferences.Load(display);
+            Unsnapped(windows[1],RECT{twoThirds,work.top,work.right,work.bottom});
+            Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
+            const bool gestured=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
+            RECT moving=Frame(windows[0]);WaitSettled(windows[0],moving,FALSE,1500);Pump(400);DismissSnapAssist();
+            trace.push_back("left beside right third frame="+Rect(Frame(windows[0])));
+            check("left_fills_up_to_window_on_right_third",gestured&&Same(Frame(windows[0]),twoThirdsLeft));
+            preferences.Save(display,3333);
+            Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
+            check("left_beside_right_third_ignores_remembered_third",Product(windows[0],L"left")&&Same(Frame(windows[0]),twoThirdsLeft));
+            Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
+            ShowWindow(windows[0],SW_MAXIMIZE);Pump(300);
+            check("maximized_left_beside_right_third",Product(windows[0],L"left")&&!IsZoomed(windows[0])&&Same(Frame(windows[0]),twoThirdsLeft));
+            const bool sided=NativeSide(windows[1],VK_RIGHT)&&Place(windows[1],RECT{twoThirds,work.top,work.right,work.bottom});
+            Pump(300);trace.push_back("arranged right third="+std::to_string(arranged(windows[1]))+" frame="+Rect(Frame(windows[1])));
+            Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
+            const bool swiped=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
+            moving=Frame(windows[0]);WaitSettled(windows[0],moving,FALSE,1500);Pump(400);DismissSnapAssist();
+            check("left_fills_up_to_arranged_right_third",sided&&swiped&&Same(Frame(windows[0]),twoThirdsLeft));
+            preferences.Save(display,remembered);
+            ShowWindow(extra,SW_RESTORE);Pump(200);
+        }
         // The gesture path: Snap Assist would offer the "free" left side.
         Unsnapped(windows[1],RECT{work.left+300,work.top+120,work.left+900,work.top+520});
         bool gestured=Focus(windows[1])&&SendGestureKeys(VK_RIGHT);

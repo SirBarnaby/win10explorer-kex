@@ -119,6 +119,8 @@ int wmain(int argc,wchar_t** argv){
     check("only_grabbed_edges_get_bars",!IsRectEmpty(&oneLine.line[1])&&IsRectEmpty(&oneLine.line[0]));
     check("edges_at_pointer",snap::EdgesAt(bottomRight,POINT{800,403},8)==snap::TopEdge&&snap::EdgesAt(bottomRight,POINT{597,402},8)==(snap::TopEdge|snap::LeftEdge)&&
         snap::EdgesAt(bottomRight,POINT{800,600},8)==0&&snap::EdgesAt(bottomRight,POINT{800,380},8)==0);
+    check("left_fills_up_to_right_third_whatever_the_remembered_split",same(snap::Place(RECT{0,0,1920,1040},-1,0,{RECT{1280,0,1920,1040}},3,3333,nullptr),RECT{0,0,1280,1040})&&
+        same(snap::Place(RECT{0,0,1920,1040},-1,0,{RECT{1280,0,1920,1040}},3,6667,nullptr),RECT{0,0,1280,1040}));
     check("hit_codes_size_their_edges",snap::EdgesForHit(12)==snap::TopEdge&&snap::EdgesForHit(15)==snap::BottomEdge&&
         snap::EdgesForHit(17)==(snap::BottomEdge|snap::RightEdge)&&snap::EdgesForHit(2)==0&&snap::EdgesForHit(1)==0);
     check("caption_under_row_line_grabs_it",snap::GrabsRowLine(bottomRight,POINT{800,405},{topRight},8,3)&&
