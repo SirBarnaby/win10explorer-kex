@@ -3,9 +3,12 @@
 #include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <iterator>
+#include <initializer_list>
 #include <fstream>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 #include "SnapLayout.h"
 
@@ -16,7 +19,12 @@ using Arranged=BOOL(WINAPI*)(HWND);
 Arranged arranged{};
 RECT work{};
 HWND initialForeground{};
-std::vector<std::string> trace;
+// Each line also goes to `live` at once: a run that is cut off still tells.
+struct Trace:std::vector<std::string> {
+    std::ofstream live;ULONGLONG started=GetTickCount64();
+    void Live(const std::string& line){if(live)live<<GetTickCount64()-started<<' '<<line<<std::endl;}
+    void push_back(std::string line){Live(line);std::vector<std::string>::push_back(std::move(line));}
+} trace;
 std::atomic<bool> sizing=false;
 std::atomic<LONG> releasedBoundary{};
 struct MotionSample { RECT frame; ULONGLONG ms; };
@@ -48,7 +56,11 @@ void Pump(unsigned ms){
     ULONGLONG until=GetTickCount64()+ms;
     do{MSG m;while(PeekMessageW(&m,nullptr,0,0,PM_REMOVE)){TranslateMessage(&m);DispatchMessageW(&m);}Sleep(10);}while(GetTickCount64()<until);
 }
+std::atomic<int> pressedPart{},lastCommand{}; // What Windows acted on, for the fixture's own windows.
+std::atomic<DWORD> busyMs{}; // How long the fixture's own windows take to lay out a new size.
 LRESULT CALLBACK WindowProc(HWND h,UINT m,WPARAM w,LPARAM l){
+    if(m==WM_NCLBUTTONDOWN)pressedPart=static_cast<int>(w);if(m==WM_SYSCOMMAND)lastCommand=static_cast<int>(w);
+    if(m==WM_SIZE&&busyMs)Sleep(busyMs);
     if(m==WM_ENTERSIZEMOVE)sizing=true;if(m==WM_EXITSIZEMOVE)sizing=false;
     LRESULT result=DefWindowProcW(h,m,w,l);
     if(measuring&&h==windows[0]&&m==WM_WINDOWPOSCHANGED)motionSamples.push_back({Frame(h),GetTickCount64()-motionStart});
@@ -181,6 +193,8 @@ bool DragDivider(long from,long to,WORD immediate=0){
     // The input thread's own steps are bounded (about 4.3 s at most); wait for
     // it to finish instead of a fixed 4.4 s, then let the frames settle.
     WaitUntil([&]{return done.load();},6000);input.join();Pump(300);
+    // Judged by where the two end up; a busy guest only takes longer.
+    WaitUntil([&]{const long line=Frame(windows[0]).right;return Near(line,to)&&Near(Frame(windows[1]).left,line);},immediate?0:4000);Pump(immediate?0:300);
     trace.push_back("divider afterLeft="+std::to_string(Frame(windows[0]).right)+" afterRight="+std::to_string(Frame(windows[1]).left));return delivered;
 }
 bool PairAt(long boundary){RECT a=Frame(windows[0]),b=Frame(windows[1]);return Near(a.left,work.left)&&Near(a.right,boundary)&&Near(b.left,boundary)&&Near(b.right,work.right)&&Near(a.top,work.top)&&Near(b.top,work.top)&&Near(a.bottom,work.bottom)&&Near(b.bottom,work.bottom);}
@@ -195,13 +209,13 @@ bool Product(HWND h,const wchar_t* action){
     std::wstring command=L"\""+program+L"\" --apply "+action+L" "+std::to_wstring(reinterpret_cast<ULONG_PTR>(h));
     STARTUPINFOW startup{sizeof(startup)};PROCESS_INFORMATION process{};
     if(!CreateProcessW(program.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,nullptr,nullptr,&startup,&process))return false;
-    CloseHandle(process.hThread);ULONGLONG deadline=GetTickCount64()+5000;
+    CloseHandle(process.hThread);const ULONGLONG started=GetTickCount64(),deadline=started+10000;
     while(WaitForSingleObject(process.hProcess,0)==WAIT_TIMEOUT&&GetTickCount64()<deadline)Pump(10);
     DWORD status=2;GetExitCodeProcess(process.hProcess,&status);if(status==STILL_ACTIVE)TerminateProcess(process.hProcess,3);
     CloseHandle(process.hProcess);
     HWND fg=GetForegroundWindow();wchar_t fgClass[64]{};GetClassNameW(fg,fgClass,64);std::string fgName;for(wchar_t c:fgClass){if(!c)break;fgName+=c<128?static_cast<char>(c):'?';}
     RECT f=Frame(h);
-    trace.push_back("product status="+std::to_string(status)+" arranged="+std::to_string(arranged(h))+" frame="+Rect(f)+" fg="+fgName);
+    trace.push_back("product status="+std::to_string(status)+" arranged="+std::to_string(arranged(h))+" frame="+Rect(f)+" fg="+fgName+(GetTickCount64()-started>2000?" slow="+std::to_string(GetTickCount64()-started):""));
     if(status==0)SettleSnapAssist();
     return status==0;
 }
@@ -401,33 +415,54 @@ bool Stacked(){
     return Near(a.top,work.top)&&Near(b.bottom,work.bottom)&&Near(a.bottom,b.top)&&Near(a.left,b.left)&&Near(a.right,work.right)&&Near(b.right,work.right);
 }
 bool StudyStack();
-Sweep RowGrabSweep(){
+// The smallest height a window takes, asked the way Windows asks.
+long MinimumHeight(HWND h){
+    MINMAXINFO info{};info.ptMinTrackSize={GetSystemMetrics(SM_CXMINTRACK),GetSystemMetrics(SM_CYMINTRACK)};info.ptMaxTrackSize={GetSystemMetrics(SM_CXMAXTRACK),GetSystemMetrics(SM_CYMAXTRACK)};
+    DWORD_PTR answer{};SendMessageTimeoutW(h,WM_GETMINMAXINFO,0,reinterpret_cast<LPARAM>(&info),SMTO_ABORTIFHUNG,1000,&answer);
+    RECT outer{};GetWindowRect(h,&outer);const RECT f=Frame(h);
+    return info.ptMinTrackSize.y-(f.top-outer.top)-(outer.bottom-f.bottom);
+}
+// Where a row line dragged to `y` belongs: neither window under its minimum.
+long RowLine(long y){return std::clamp(y,work.top+MinimumHeight(windows[0]),work.bottom-MinimumHeight(windows[1]));}
+// floatTop: how far down the windows floated before they were stacked. Windows
+// keeps that place for a snapped window, and a jump back to it only shows when
+// it is far from the snapped one.
+Sweep RowGrabSweep(long floatTop,long distance){
     Sweep sweep;
-    const long height=work.bottom-work.top,distance=height/10;
+    auto stack=[&]{
+        for(int i=0;i<2;++i)Unsnapped(windows[i],RECT{work.right-900-i*60,work.top+floatTop+i*40,work.right-200-i*60,work.top+floatTop+450+i*40});
+        return StudyStack();
+    };
+    stack();
     for(int front=0;front<2;++front)for(const long offset:{0L,2L,4L,6L,8L})for(const long direction:{-1L,1L}){
         ++sweep.total;
-        if(!Stacked()&&!StudyStack()){trace.push_back("sweep: stack failed");continue;}
+        if(!Stacked()&&!stack()){trace.push_back("sweep: stack failed");continue;}
         const RECT bottom=Frame(windows[1]);
-        const long x=(bottom.left+bottom.right)/2,line=bottom.top,wanted=line+direction*distance;
+        const long x=(bottom.left+bottom.right)/2,line=bottom.top,wanted=RowLine(line+direction*distance);
         if(!Focus(windows[front])){trace.push_back("sweep: focus failed");continue;}
         std::atomic<bool> done=false;LRESULT part{};HWND hit{};
+        long strayTop=0,strayBottom=0; // The outer edges' furthest from home, at any step.
+        auto watch=[&]{strayTop=std::max(strayTop,std::abs(Frame(windows[0]).top-work.top));strayBottom=std::max(strayBottom,std::abs(Frame(windows[1]).bottom-work.bottom));};
         std::thread input([&]{
             MovePointer(x,line+offset);Sleep(250);
             hit=WindowFromPoint(POINT{x,line+offset});DWORD_PTR answer{};
             SendMessageTimeoutW(GetAncestor(hit,GA_ROOT),WM_NCHITTEST,0,MAKELPARAM(x,line+offset),SMTO_ABORTIFHUNG,150,&answer);part=static_cast<LRESULT>(answer);
             Mouse(MOUSEEVENTF_LEFTDOWN);Sleep(60);
-            for(int step=1;step<=12;++step){MovePointer(x,line+offset+direction*distance*step/12);Sleep(16);}
-            Sleep(120);Mouse(MOUSEEVENTF_LEFTUP);done=true;
+            for(int step=1;step<=12;++step){MovePointer(x,line+offset+direction*distance*step/12);Sleep(16);watch();}
+            Sleep(120);watch();Mouse(MOUSEEVENTF_LEFTUP);
+            for(int look=0;look<20;++look){Sleep(15);watch();}
+            done=true;
         });
         WaitUntil([&]{return done.load();},8000);input.join();
-        WaitUntil([]{return Stacked();},9000);Pump(300);
+        WaitUntil([]{return Stacked();},6000);Pump(300);
         const RECT a=Frame(windows[0]),b=Frame(windows[1]);
         const bool outer=Near(a.top,work.top)&&Near(b.bottom,work.bottom),meet=Near(a.bottom,b.top)&&Near(a.left,b.left),
                    follow=std::abs(b.top-wanted)<=12;
         sweep.outer+=outer;sweep.meet+=meet;sweep.follow+=follow;
-        trace.push_back("sweep front="+std::to_string(front)+" offset="+std::to_string(offset)+" dir="+std::to_string(direction)+
-            " hit="+std::to_string(GetAncestor(hit,GA_ROOT)==windows[0]?0:GetAncestor(hit,GA_ROOT)==windows[1]?1:-1)+" part="+std::to_string(part)+
-            " top="+Rect(a)+" bottom="+Rect(b)+" wanted="+std::to_string(wanted)+(outer&&meet&&follow?" ok":" FAIL"));
+        trace.push_back("sweep float="+std::to_string(floatTop)+" front="+std::to_string(front)+" offset="+std::to_string(offset)+" dir="+std::to_string(direction)+
+            " hit="+std::to_string(GetAncestor(hit,GA_ROOT)==windows[0]?0:GetAncestor(hit,GA_ROOT)==windows[1]?1:-1)+" part="+std::to_string(part)+" pressed="+std::to_string(pressedPart.load())+" command="+std::to_string(lastCommand.load())+
+            " top="+Rect(a)+" bottom="+Rect(b)+" wanted="+std::to_string(wanted)+" stray="+std::to_string(strayTop)+","+std::to_string(strayBottom)+
+            " arranged="+std::to_string(arranged(windows[0]))+std::to_string(arranged(windows[1]))+(outer&&meet&&follow?" ok":" FAIL"));
     }
     return sweep;
 }
@@ -435,12 +470,13 @@ Sweep RowGrabSweep(){
 // times with the product's own commands; every arrangement must land.
 std::pair<int,int> SnapSweep(){
     int total=0,good=0;
-    const long middle=work.left+(work.right-work.left)/2;
     for(int round=0;round<5;++round){
         ++total;
         const bool stack=Product(windows[0],L"right")&&Product(windows[0],L"up")&&Product(windows[1],L"right")&&Product(windows[1],L"down")&&Stacked();
         good+=stack;
         ++total;
+        // The halves take over the column line the stack used.
+        const long middle=Frame(windows[1]).left;
         const bool halves=Product(windows[0],L"left")&&Product(windows[1],L"right")&&
             Same(Frame(windows[0]),RECT{work.left,work.top,middle,work.bottom})&&Same(Frame(windows[1]),RECT{middle,work.top,work.right,work.bottom});
         good+=halves;
@@ -448,6 +484,108 @@ std::pair<int,int> SnapSweep(){
             " a="+Rect(Frame(windows[0]))+" b="+Rect(Frame(windows[1])));
     }
     return {good,total};
+}
+// One row drag through `path` (line positions, then release), with both
+// frames watched at every step. ok: the outer edges stayed, the windows meet,
+// and the line is where the pointer left it (or at a window's minimum).
+struct DragStyle {DWORD hold=60,step=16,rest=250;bool settle=true;};
+bool ProbeDrag(const std::string& name,int grab,long offset,const std::vector<long>& path,const DragStyle& style={}){
+    const RECT a0=Frame(windows[0]),b0=Frame(windows[1]);
+    const long x=(b0.left+b0.right)/2,from=(grab?b0.top:a0.bottom)+offset;
+    if(style.settle&&!Focus(windows[grab])){trace.push_back("probe "+name+": focus failed FAIL");return false;}
+    std::atomic<bool> done=false;std::string steps;RECT last[2]{a0,b0};
+    auto watch=[&]{const RECT a=Frame(windows[0]),b=Frame(windows[1]);if(!EqualRect(&a,&last[0])||!EqualRect(&b,&last[1])){last[0]=a;last[1]=b;steps+=" "+std::to_string(a.top)+"-"+std::to_string(a.bottom)+"/"+std::to_string(b.top)+"-"+std::to_string(b.bottom);}};
+    std::thread input([&]{
+        MovePointer(x,from);Sleep(style.rest);
+        // A press that something else takes is told from one that is lost.
+        const HWND under=GetAncestor(WindowFromPoint(POINT{x,from}),GA_ROOT);
+        if(under!=windows[0]&&under!=windows[1]){wchar_t type[64]{};GetClassNameW(under,type,64);steps+=" under=";for(wchar_t c:type){if(!c)break;steps+=c<128?static_cast<char>(c):'?';}}
+        Mouse(MOUSEEVENTF_LEFTDOWN);if(style.hold)Sleep(style.hold);
+        long y=from;
+        for(const long to:path){const long start=y;for(int step=1;step<=12;++step){y=start+(to-start)*step/12;MovePointer(x,y);Sleep(style.step);watch();}Sleep(60);watch();}
+        Mouse(MOUSEEVENTF_LEFTUP);
+        for(int look=0;look<40;++look){Sleep(10);watch();}
+        done=true;
+    });
+    WaitUntil([&]{return done.load();},15000);input.join();
+    const long wanted=RowLine(path.back()-offset);
+    auto landed=[&]{const RECT a=Frame(windows[0]),b=Frame(windows[1]);return Stacked()&&std::abs(a.bottom-wanted)<=12&&std::abs(b.top-wanted)<=12;};
+    WaitUntil(landed,4000);Pump(300);
+    const bool ok=landed();
+    trace.push_back("probe "+name+" grab="+std::to_string(grab)+" off="+std::to_string(offset)+" pressed="+std::to_string(pressedPart.load())+" command="+std::to_string(lastCommand.load())+" from="+Rect(a0)+Rect(b0)+" to="+Rect(Frame(windows[0]))+Rect(Frame(windows[1]))+
+        " wanted="+std::to_string(wanted)+" arranged="+std::to_string(arranged(windows[0]))+std::to_string(arranged(windows[1]))+(ok?" ok":" FAIL")+" steps:"+steps);
+    return ok;
+}
+struct Tally {int good{},total{};bool All()const{return total&&good==total;}std::string Text()const{return std::to_string(good)+"/"+std::to_string(total);}};
+// The drags a hand makes that a steady sweep does not: to the screen's edges
+// and back, quick ones right after each other, after Windows' own corners, and
+// from windows that were maximized or tall. stacks: every set-up of a stack.
+struct RowDrags {Tally edge,quick,other,caption,stacks;};
+// A fresh stack from floating windows at `top`, `tall` high.
+bool FreshStack(Tally& stacks,long top=200,long tall=450){
+    for(int i=0;i<2;++i)Unsnapped(windows[i],RECT{work.right-900-i*60,work.top+top+i*30,work.right-200-i*60,work.top+top+tall+i*30});
+    const bool ok=StudyStack();++stacks.total;stacks.good+=ok;
+    if(!ok)trace.push_back("stack set-up FAIL "+Rect(Frame(windows[0]))+Rect(Frame(windows[1])));
+    return ok;
+}
+bool Keys(std::initializer_list<WORD> keys){
+    std::vector<INPUT> in;for(WORD k:keys){INPUT i{};i.type=INPUT_KEYBOARD;i.ki.wVk=k;in.push_back(i);}
+    for(auto k=std::rbegin(keys);k!=std::rend(keys);++k){INPUT i{};i.type=INPUT_KEYBOARD;i.ki.wVk=*k;i.ki.dwFlags=KEYEVENTF_KEYUP;in.push_back(i);}
+    const bool sent=SendInput(static_cast<UINT>(in.size()),in.data(),sizeof(INPUT))==in.size();Pump(700);return sent;
+}
+// Windows' own corners by keyboard.
+void NativeCorner(HWND h,WORD row){if(Focus(h)){Keys({VK_LWIN,VK_RIGHT});DismissSnapAssist();Focus(h);Keys({VK_LWIN,row});DismissSnapAssist();}}
+bool SizingCursor(){CURSORINFO c{sizeof(c)};return GetCursorInfo(&c)&&c.hCursor==LoadCursorW(nullptr,IDC_SIZENS);}
+// A press on the first caption pixel under the line (where Windows stops
+// showing the sizing cursor) stays a caption press for a click and for a drag
+// to the side, and nothing keeps sizing.
+bool CaptionKept(bool sideways){
+    const RECT top=Frame(windows[0]),before=Frame(windows[1]);const long x=(before.left+before.right)/2;long y=before.top+4;
+    if(!Focus(windows[1]))return false;
+    MovePointer(x,y);Pump(250);
+    while(y<before.top+14&&SizingCursor()){MovePointer(x,++y);Pump(80);}
+    trace.push_back("caption starts "+std::to_string(y-before.top)+" under the line");
+    // From a second thread: a caption press holds this one, which owns the
+    // plain windows, until the button is up.
+    std::atomic<bool> done=false;
+    std::thread input([&]{
+        Mouse(MOUSEEVENTF_LEFTDOWN);Sleep(60);
+        if(sideways)for(int step=1;step<=12;++step){MovePointer(x-step*25,y+step/4);Sleep(16);}
+        Mouse(MOUSEEVENTF_LEFTUP);done=true;
+    });
+    WaitUntil([&]{return done.load();},6000);input.join();Pump(500);
+    const RECT released=Frame(windows[1]);
+    MovePointer(x-120,y+150);Pump(300);
+    const RECT after=Frame(windows[1]),topAfter=Frame(windows[0]);
+    // To the side, Windows takes the window loose at its floating size.
+    const bool ok=EqualRect(&released,&after)&&EqualRect(&top,&topAfter)&&(sideways?!arranged(windows[1]):EqualRect(&before,&after)!=0);
+    trace.push_back(std::string("caption ")+(sideways?"sideways":"click")+" before="+Rect(before)+" released="+Rect(released)+" after="+Rect(after)+" top="+Rect(topAfter)+(ok?" ok":" FAIL"));
+    return ok;
+}
+RowDrags DriveRows(const std::string& tag){
+    RowDrags all;
+    const long height=work.bottom-work.top,mid=work.top+height/2,up=mid-height/10,down=mid+height/10;
+    const long first=work.top+1,last=work.bottom-1;
+    auto drag=[](Tally& t,const std::string& name,int grab,long offset,const std::vector<long>& path,const DragStyle& style={}){++t.total;t.good+=ProbeDrag(name,grab,offset,path,style);};
+    for(int grab=0;grab<2;++grab){
+        const std::string g=tag+(grab?" B":" T");
+        for(const long to:{last,first}){
+            const std::string e=to==last?" bottom":" top";
+            FreshStack(all.stacks);drag(all.edge,"to"+e+g,grab,1,{to});drag(all.edge,"then mid"+g,grab,1,{mid});drag(all.edge,"then up"+g,grab,1,{up});
+            FreshStack(all.stacks);drag(all.edge,"to"+e+" and back"+g,grab,1,{to,up});drag(all.edge,"then down"+g,grab,1,{down});
+        }
+        FreshStack(all.stacks);drag(all.quick,"quick"+g,grab,1,{up},{0,3,30});drag(all.quick,"quick back"+g,grab,1,{down},{0,3,0,false});drag(all.quick,"quick third"+g,grab,1,{mid},{0,1,0,false});
+        for(int i=0;i<2;++i)Unsnapped(windows[i],RECT{work.right-900,work.top+200,work.right-200,work.top+650});
+        NativeCorner(windows[0],VK_UP);NativeCorner(windows[1],VK_DOWN);
+        drag(all.other,"native corners"+g,grab,1,{up});drag(all.other,"native corners again"+g,grab,1,{down});
+        for(HWND h:windows){ShowWindow(h,SW_SHOWMAXIMIZED);Pump(300);}
+        ++all.stacks.total;if(StudyStack())++all.stacks.good;else trace.push_back("stack set-up from maximized FAIL "+Rect(Frame(windows[0]))+Rect(Frame(windows[1])));
+        drag(all.other,"from maximized"+g,grab,1,{up});
+        FreshStack(all.stacks,20,700);drag(all.other,"tall"+g,grab,1,{up});drag(all.other,"tall again"+g,grab,1,{down});
+        for(const bool sideways:{false,true}){FreshStack(all.stacks);++all.caption.total;all.caption.good+=CaptionKept(sideways);}
+    }
+    trace.push_back("row drags"+tag+" far="+all.edge.Text()+" quick="+all.quick.Text()+" other="+all.other.Text()+" caption="+all.caption.Text()+" stacks="+all.stacks.Text());
+    return all;
 }
 bool StudyStack(){
     for(int round=0;round<2;++round){
@@ -512,7 +650,7 @@ int wmain(int argc,wchar_t** argv){
     WNDCLASSW c{};c.hInstance=GetModuleHandleW(nullptr);c.lpfnWndProc=WindowProc;c.lpszClassName=L"Win10NativePatch.SnapIntegration";c.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1);c.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     if(!RegisterClassW(&c)||!arranged)return 2;
     MONITORINFO info{sizeof(info)};GetMonitorInfoW(MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY),&info);work=info.rcWork;
-    externalFrames=argc>=4;
+    externalFrames=argc>=4;trace.live.open(std::wstring(argv[1])+L".trace");
     WINDOWPLACEMENT originalPlacement[2]{{sizeof(WINDOWPLACEMENT)},{sizeof(WINDOWPLACEMENT)}};
     HWND originalFrames[2]{};
     if(externalFrames){
@@ -535,7 +673,7 @@ int wmain(int argc,wchar_t** argv){
     Pump(300);
     initialForeground=GetForegroundWindow();
     std::vector<std::pair<std::string,bool>> checks;
-    auto check=[&](const char* n,bool p){checks.emplace_back(n,p);};
+    auto check=[&](const char* n,bool p){checks.emplace_back(n,p);trace.Live(std::string(p?"pass ":"CHECK FAIL ")+n);};
     DWORD startingShare=snap::Preferences{}.Load(snap::DisplayIdentity(MonitorFromWindow(windows[0],MONITOR_DEFAULTTONEAREST)));
     ULONGLONG started=GetTickCount64();
     bool productStart=Product(windows[0],L"left")&&Product(windows[1],L"right");
@@ -615,8 +753,11 @@ int wmain(int argc,wchar_t** argv){
     check("focus_change_cancels_held_modifier_command",focus&&held&&changedFocus&&EqualRect(&aBefore,&aAfter)&&EqualRect(&bBefore,&bAfter));
     bool paired=Product(windows[0],L"left")&&Product(windows[1],L"right");
     bool immediate=paired&&DragDivider(Frame(windows[0]).right-1,sixty,VK_DOWN);
-    LONG completedBoundary=releasedBoundary.load();RECT immediateCorner=Frame(windows[0]);
-    check("immediate_corner_uses_completed_user_resize",immediate&&Near(immediateCorner.right,completedBoundary)&&Near(immediateCorner.bottom,work.bottom)&&Near(immediateCorner.top,work.top+(work.bottom-work.top)/2));
+    // Judged by where the corner ends up; a busy guest only takes longer.
+    const LONG completedBoundary=sixty;const ULONGLONG cornerStart=GetTickCount64();
+    const bool cornered=WaitUntil([&]{const RECT f=Frame(windows[0]);return Near(f.right,completedBoundary)&&Near(f.bottom,work.bottom)&&Near(f.top,work.top+(work.bottom-work.top)/2);},3000);
+    trace.push_back("immediate corner="+Rect(Frame(windows[0]))+" boundary="+std::to_string(completedBoundary)+" at release="+std::to_string(releasedBoundary.load())+" after="+std::to_string(GetTickCount64()-cornerStart));
+    check("immediate_corner_uses_completed_user_resize",immediate&&cornered);
     check("immediate_user_resize_is_persisted",Near(snap::Tile(work,false,0,preferences.Load(display)).right,completedBoundary));
     if(!externalFrames){
         // Layouts that Windows did not arrange: apps that opened in place,
@@ -715,11 +856,34 @@ int wmain(int argc,wchar_t** argv){
     }
     // Reliability sweeps, both runs.
     {
-        const Sweep grab=RowGrabSweep();
+        const long height=work.bottom-work.top;
+        const Sweep grab=RowGrabSweep(80,height/10),low=RowGrabSweep(height/4,height/4);
+        trace.push_back("row grab sweep low total="+std::to_string(low.total)+" outer="+std::to_string(low.outer)+" meet="+std::to_string(low.meet)+" follow="+std::to_string(low.follow));
+        check("low_floating_row_grab_sweep_outer_edges_stay",low.total==20&&low.outer==low.total);
+        check("low_floating_row_grab_sweep_windows_meet",low.total==20&&low.meet==low.total);
+        check("low_floating_row_grab_sweep_line_follows_pointer",low.total==20&&low.follow==low.total);
         trace.push_back("row grab sweep total="+std::to_string(grab.total)+" outer="+std::to_string(grab.outer)+" meet="+std::to_string(grab.meet)+" follow="+std::to_string(grab.follow));
         check("row_grab_sweep_outer_edges_stay",grab.total==20&&grab.outer==grab.total);
         check("row_grab_sweep_windows_meet",grab.total==20&&grab.meet==grab.total);
         check("row_grab_sweep_line_follows_pointer",grab.total==20&&grab.follow==grab.total);
+        const RowDrags rows=DriveRows("");
+        check("far_row_drags_keep_both_windows_on_the_line",rows.edge.All());
+        check("quick_row_drags_keep_both_windows_on_the_line",rows.quick.All());
+        check("row_drags_from_every_start_keep_both_windows_on_the_line",rows.other.All());
+        check("caption_under_the_line_stays_a_caption",rows.caption.All());
+        check("every_stack_set_up_lands",rows.stacks.All());
+        // Windows that need a while for every new size, like a full folder.
+        if(!externalFrames){
+            Tally slow;
+            for(const DWORD ms:{60u,150u})for(int side=0;side<2;++side){
+                FreshStack(slow);busyMs=ms;
+                const std::string g=" busy "+std::to_string(ms)+(side?" B":" T");
+                for(const auto& [name,to,style]:{std::tuple<const char*,long,DragStyle>{"steady",work.top+height*2/5,{}},{"quick",work.top+height*3/5,{0,3,30}},{"long",work.top+height/4,{0,6,30}}}){++slow.total;slow.good+=ProbeDrag(name+g,side,1,{to},style);}
+                busyMs=0;
+            }
+            trace.push_back("busy row drags "+slow.Text());
+            check("busy_windows_stay_on_the_dragged_line",slow.All());
+        }
         const auto [good,total]=SnapSweep();
         trace.push_back("snap sweep "+std::to_string(good)+"/"+std::to_string(total));
         check("snap_sweep_every_arrangement_lands",good==total);

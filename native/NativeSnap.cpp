@@ -17,6 +17,7 @@
 #include <timeapi.h>
 #include <shellapi.h>
 #include <dwmapi.h>
+#include <shellscalingapi.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -86,6 +87,23 @@ RECT Center(const RECT& work, SIZE size) {
     long top = work.top + (Height(work)-height)/2;
     return RECT{left,top,left+width,top+height};
 }
+// The invisible resize border around the visible DWM frame, per side.
+RECT Margin(const Bounds& b) {
+    return {b.frame.left-b.outer.left,b.frame.top-b.outer.top,b.outer.right-b.frame.right,b.outer.bottom-b.frame.bottom};
+}
+RECT Outer(const RECT& frame,const RECT& margin) {
+    return {frame.left-margin.left,frame.top-margin.top,frame.right+margin.right,frame.bottom+margin.bottom};
+}
+RECT Inner(const RECT& outer,const RECT& margin) {
+    return {outer.left+margin.left,outer.top+margin.top,outer.right-margin.right,outer.bottom-margin.bottom};
+}
+// The widest invisible border on the display: a window that is scaled for
+// another DPI still has its border stretched to the display's.
+LONG BorderLimit(HWND h,HMONITOR display) {
+    UINT dpi=std::max(96u,GetDpiForWindow(h)),x{},y{};
+    if(SUCCEEDED(GetDpiForMonitor(display,MDT_EFFECTIVE_DPI,&x,&y)))dpi=std::max(dpi,x);
+    return GetSystemMetricsForDpi(SM_CXSIZEFRAME,dpi)+GetSystemMetricsForDpi(SM_CXPADDEDBORDER,dpi);
+}
 bool ReadBounds(HWND h, Bounds& b) {
     b.display=MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{sizeof(info)};
@@ -94,18 +112,19 @@ bool ReadBounds(HWND h, Bounds& b) {
     RECT frame{};
     if (SUCCEEDED(DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&frame,sizeof(frame))) &&
         Width(frame)>0 && Height(frame)>0) b.frame=frame;
+    // DWM's frame trails the window rectangle while the window moves, so a
+    // border read then is off by a step: it is put right, and the frame is
+    // taken from the window rectangle, which is current.
+    b.frame=Inner(b.outer,snap::BorderMargin(Margin(b),BorderLimit(h,b.display),IsZoomed(h)!=FALSE));
     return Width(b.work)>0 && Height(b.work)>0;
 }
-// The invisible resize border around the visible DWM frame, per side.
-RECT Margin(const Bounds& b) {
-    return {b.frame.left-b.outer.left,b.frame.top-b.outer.top,b.outer.right-b.frame.right,b.outer.bottom-b.frame.bottom};
-}
-RECT Outer(const RECT& frame,const RECT& margin) {
-    return {frame.left-margin.left,frame.top-margin.top,frame.right+margin.right,frame.bottom+margin.bottom};
-}
+// How long a snap waits for a busy window (a folder still filling, an app
+// laying out its last move) before it gives up on it. One that Windows
+// already counts as hung returns at once.
+constexpr UINT kPatience=1000;
 bool Responsive(HWND h) {
     DWORD_PTR result{};
-    return SendMessageTimeout(h,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,150,&result)!=0;
+    return SendMessageTimeout(h,WM_NULL,0,0,SMTO_ABORTIFHUNG|SMTO_BLOCK,kPatience,&result)!=0;
 }
 bool Cloaked(HWND h) {
     BOOL cloaked{};
@@ -137,13 +156,21 @@ bool Eligible(HWND h, bool test = false) {
     if (!(style&WS_CAPTION) && Near(b.frame,b.monitor,2)) return false;
     return Responsive(h);
 }
-bool Minimum(HWND h, SIZE& size) {
+// The smallest window rectangle the window takes. Like Windows, the question
+// carries the system's own limits: a window without limits of its own leaves
+// them as they are. Without an answer in time the system's limit stands.
+SIZE Minimum(HWND h,UINT wait=kPatience) {
+    const UINT dpi=std::max(96u,GetDpiForWindow(h));
+    auto metric=[dpi](int index){return static_cast<LONG>(GetSystemMetricsForDpi(index,dpi));};
+    const SIZE system{metric(SM_CXMINTRACK),metric(SM_CYMINTRACK)};
     MINMAXINFO info{};
+    info.ptMaxSize={metric(SM_CXMAXIMIZED),metric(SM_CYMAXIMIZED)};
+    info.ptMinTrackSize={system.cx,system.cy};
+    info.ptMaxTrackSize={metric(SM_CXMAXTRACK),metric(SM_CYMAXTRACK)};
     DWORD_PTR result{};
     if (!SendMessageTimeout(h,WM_GETMINMAXINFO,0,reinterpret_cast<LPARAM>(&info),
-                            SMTO_ABORTIFHUNG|SMTO_BLOCK,150,&result)) return false;
-    size={std::max(1L,info.ptMinTrackSize.x),std::max(1L,info.ptMinTrackSize.y)};
-    return true;
+                            SMTO_ABORTIFHUNG|SMTO_BLOCK,wait,&result)) return system;
+    return {std::max(1L,info.ptMinTrackSize.x),std::max(1L,info.ptMinTrackSize.y)};
 }
 // Waits for the next message or 2 ms. While an action runs, FastTimer holds
 // the 1 ms system timer period, so Windows' replies are seen at once instead
@@ -288,6 +315,13 @@ bool NativeSide(const Target& target,int side,bool* ignored=nullptr){
             if(stable>=3&&!currentArranged&&!currentMaximized)break;
             Idle();
         }while(GetTickCount64()<deadline);
+        // No change from a window that was too busy to act on the command is
+        // not a refusal: once it answers, it has taken it.
+        if(!anyChange&&Responsive(target.window)){
+            Pump();Bounds now;if(!SameTarget(target)||!ReadBounds(target.window,now))return false;
+            if(isWindowArranged(target.window)&&OnRequestedSide(now,side))return true;
+            anyChange=!Near(now.frame,b.frame,0);
+        }
         if(!anyChange&&!beforeArranged&&!beforeMaximized){if(ignored)*ignored=true;return false;}
     }
     Bounds b;return SameTarget(target)&&ReadBounds(target.window,b)&&isWindowArranged(target.window)&&
@@ -429,6 +463,14 @@ void FlushDiary(){
     }
     diary.clear();
 }
+// A snap that did not land leaves one line too.
+void NoteFailedSnap(HWND h,int action,ULONGLONG started){
+    std::string why;for(const wchar_t c:lastError)why+=c<128?static_cast<char>(c):'?';
+    Bounds b;ReadBounds(h,b);
+    Note("snap failed "+Hex(h)+" action="+std::to_string(action)+" after="+std::to_string(GetTickCount64()-started)+" frame="+RectJson(b.frame)+
+        " arranged="+std::to_string(isWindowArranged&&isWindowArranged(h))+" "+why);
+    FlushDiary();
+}
 // A second look a second after the drag ended: whether anything moved the
 // windows afterwards.
 void LateTick(){
@@ -437,11 +479,29 @@ void LateTick(){
     for(HWND h:lateWindows)line+=" "+Hex(h)+"="+(IsWindow(h)?RectJson(FrameNow(h)):std::string("gone"));
     lateWindows.clear();Note(line);FlushDiary();
 }
-struct Follower {HWND window{};snap::Link link;RECT frame{},margin{},placed{};SIZE minimum{};bool native{};};
-// held: the frame last sent to hold the dragged window at a neighbour's minimum.
-struct Drag {HWND window{};Bounds bounds;std::vector<Follower> followers;HWINEVENTHOOK moves{};LONG thickness{};RECT last{},margin{},held{};
-    unsigned edges{};bool sizing{},released{};ULONGLONG stillSince{},releasedAt{};};
+// sentAt, sends: when the neighbour was last sent to `placed`, and how often.
+struct Follower {HWND window{};snap::Link link;RECT frame{},margin{},placed{};SIZE minimum{};bool native{};ULONGLONG sentAt{};int sends{};};
+// last: the dragged frame, read as the edge drag it is; seen: as it really is.
+// held: the frame last sent to put the dragged window where the neighbours
+// let it go. border: Windows shows a sizing cursor, so `edges` are grabbed.
+struct Drag {HWND window{};Bounds bounds;std::vector<Follower> followers;HWINEVENTHOOK moves{};LONG thickness{};RECT last{},seen{},margin{},held{};
+    unsigned edges{};bool border{},sizing{},released{};ULONGLONG stillSince{},releasedAt{},heldAt{};int holds{};
+    // A drag that Regrab started: where the button went down, and from the
+    // release on the place of the top edge.
+    std::optional<POINT> press;std::optional<LONG> aim;};
 std::optional<Drag> drag;
+// Windows still on their way to a place when their drag ended early because
+// the next one began: that place is where the next drag finds them.
+struct Pending {HWND window{};RECT frame{};ULONGLONG until{};};
+std::vector<Pending> pending;
+// Where each window last came to rest after a drag or a snap: a drag that is
+// reported late began there.
+std::map<HWND,RECT> rested;
+void Rest(HWND h,const RECT& frame){
+    for(auto i=rested.begin();i!=rested.end();)if(!IsWindow(i->first))i=rested.erase(i);else ++i;
+    rested[h]=frame;
+}
+bool At(HWND h,const RECT& frame){Bounds b;return ReadBounds(h,b)&&Near(b.frame,frame,2);}
 HWINEVENTHOOK resizeEvents{};
 ULONGLONG dimStart{};
 void EndDrag(){
@@ -455,25 +515,37 @@ void EndDrag(){
         if(mainWindow)SetTimer(mainWindow,kLateTimer,1000,nullptr);
     }else if(drag)diary.clear();
     if(drag&&drag->moves)UnhookWinEvent(drag->moves);
+    if(drag&&drag->released){
+        const ULONGLONG until=GetTickCount64()+1500;
+        for(const auto& f:drag->followers)if(f.sends&&!At(f.window,f.placed))pending.push_back({f.window,f.placed,until});
+        if(drag->holds&&!At(drag->window,drag->held))pending.push_back({drag->window,drag->held,until});
+        Rest(drag->window,drag->holds?drag->held:drag->last);
+        for(const auto& f:drag->followers)Rest(f.window,f.placed);
+    }
     drag.reset();
 }
 // Reads the dragged frame and keeps the last one that was an edge drag.
 // Returns false once the drag turned out to be a move: a title-bar drag
 // moves all four edges (Windows unsnaps the window) and nothing follows.
 // After the first edge step, a frame that looks like a move is only skipped:
-// a long drag must not lose its neighbours to one odd frame.
+// a long drag must not lose its neighbours to one odd frame. A grabbed border
+// moves its own edges only, whatever the window does with the others (some
+// jump back to where the window floated): those count as still in place, and
+// the release puts them back.
 bool ReadDrag(Drag& d){
     RECT outer{};
     if(IsZoomed(d.window))return false;
     if(!GetWindowRect(d.window,&outer))return d.sizing;
-    const RECT f{outer.left+d.margin.left,outer.top+d.margin.top,outer.right-d.margin.right,outer.bottom-d.margin.bottom};
-    switch(snap::Classify(d.bounds.frame,f)){
-    case snap::Motion::Edge:
-        if(!EqualRect(&f,&d.last)){d.stillSince=GetTickCount64();Note("step "+Since()+" "+RectJson(f));}
-        d.last=f;d.sizing=true;return true;
-    case snap::Motion::Move:Note("odd "+Since()+" "+RectJson(f));return d.sizing;
-    default:return true;
-    }
+    const RECT f=Inner(outer,d.margin);
+    const snap::Motion motion=snap::Classify(d.bounds.frame,f);
+    if(motion==snap::Motion::Still&&!d.sizing)return true; // Back at its start is a step like any other.
+    const bool jumped=motion==snap::Motion::Move&&d.border&&snap::Sheared(d.bounds.frame,f,d.edges);
+    if(!EqualRect(&f,&d.seen)){d.stillSince=GetTickCount64();Note((jumped?"jump ":motion==snap::Motion::Move?"odd ":"step ")+Since()+" "+RectJson(f));}
+    d.seen=f;
+    if(motion==snap::Motion::Move&&!jumped)return d.sizing;
+    d.last=d.border?snap::Project(d.bounds.frame,f,d.edges):f;d.sizing=true;
+    if(d.aim)d.last.top=*d.aim;
+    return true;
 }
 // The dragged frame where the neighbours let it go: like Windows' own divider,
 // a shared edge stops where a neighbour reaches its minimum size.
@@ -498,26 +570,61 @@ void DrawDrag(const Drag& d){
     }
 }
 // Puts a neighbour against the dragged frame's new edge. Windows' own joint
-// resize may already have placed a native partner, and a target already sent
-// is not sent again.
+// resize may already have placed a native partner. A place already sent is
+// only sent again when the window has not taken it after a while: a busy one
+// can drop or rework a request.
+constexpr ULONGLONG kResend=350;
+constexpr int kSends=4;
+// A window that was closed, minimized or maximized since has left the drag.
+bool Left(HWND h){return !IsWindow(h)||!IsWindowVisible(h)||IsIconic(h)||IsZoomed(h);}
 void PlaceFollower(Follower& f,const RECT& dragged){
+    if(Left(f.window))return;
     const RECT target=snap::Follow(f.frame,f.link,dragged,f.minimum);
-    if(EqualRect(&target,&f.placed)&&!EqualRect(&f.placed,&f.frame))return;
-    if(RECT current{};SUCCEEDED(DwmGetWindowAttribute(f.window,DWMWA_EXTENDED_FRAME_BOUNDS,&current,sizeof(current)))&&EqualRect(&current,&target)){f.placed=target;return;}
+    const ULONGLONG now=GetTickCount64();
+    const bool same=EqualRect(&target,&f.placed)&&f.sends;
+    if(same&&(now-f.sentAt<kResend||f.sends>=kSends))return;
+    if(At(f.window,target)){f.placed=target;return;}
     const RECT out=Outer(target,f.margin);
     SetWindowPos(f.window,nullptr,out.left,out.top,Width(out),Height(out),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
-    f.placed=target;Note("place "+Since()+" "+Hex(f.window)+" "+RectJson(target));
+    f.sends=same?f.sends+1:1;f.sentAt=now;
+    f.placed=target;Note("place "+Since()+" "+Hex(f.window)+" "+RectJson(target)+(f.sends>1?" again":""));
 }
 // After the release: the neighbours follow each step of a window still
-// catching up, and a window dragged past a neighbour's minimum goes back to
-// where the neighbour stopped, so the two always meet.
+// catching up, and the dragged window goes where the neighbours let it: back
+// to where a neighbour stopped at its minimum, and with its other edges where
+// they were, so the two always meet.
 void Catch(Drag& d,bool natives){
     const RECT at=Held(d);
     for(auto& follower:d.followers)if(natives||!follower.native)PlaceFollower(follower,at);
-    if(EqualRect(&at,&d.last)||EqualRect(&at,&d.held))return;
+    if(Near(at,d.seen,1))return;
+    const ULONGLONG now=GetTickCount64();
+    const bool same=EqualRect(&at,&d.held)&&d.holds;
+    if(same&&(now-d.heldAt<kResend||d.holds>=kSends))return;
     const RECT out=Outer(at,d.margin);
     SetWindowPos(d.window,nullptr,out.left,out.top,Width(out),Height(out),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+    d.holds=same?d.holds+1:1;d.heldAt=now;
     d.held=at;Note("hold "+Since()+" "+RectJson(at));
+}
+// Whether the drag has come to rest: the dragged window and every neighbour
+// are where they were sent. A neighbour that will not get as small as it was
+// asked to (an app that enforces a minimum it does not report) has shown its
+// real minimum, and the line goes back to it.
+bool Landed(Drag& d){
+    bool landed=Near(Held(d),d.seen,2);
+    const ULONGLONG now=GetTickCount64();
+    for(auto& f:d.followers){
+        if(Left(f.window)||At(f.window,f.placed)||(f.native&&f.sends>=kSends))continue;
+        landed=false;
+        Bounds b;
+        if(f.native||f.sends<kSends||now-f.sentAt<kResend||!ReadBounds(f.window,b))continue;
+        const SIZE real{std::max(f.minimum.cx,Width(b.frame)),std::max(f.minimum.cy,Height(b.frame))};
+        const bool wider=(f.link.edge[0]||f.link.edge[2])&&real.cx>Width(f.placed)+2,taller=(f.link.edge[1]||f.link.edge[3])&&real.cy>Height(f.placed)+2;
+        if(!wider&&!taller)continue;
+        if(wider)f.minimum.cx=real.cx;
+        if(taller)f.minimum.cy=real.cy;
+        f.sends=0;Note("minimum "+Since()+" "+Hex(f.window)+" "+std::to_string(f.minimum.cx)+","+std::to_string(f.minimum.cy));
+    }
+    return landed;
 }
 void TrackDrag(Drag& d){
     if(!ReadDrag(d)){EndDrag();return;}
@@ -527,41 +634,129 @@ void TrackDrag(Drag& d){
 void CALLBACK DragMoved(HWINEVENTHOOK,DWORD,HWND h,LONG object,LONG child,DWORD,DWORD){
     if(drag&&h==drag->window&&object==OBJID_WINDOW&&child==CHILDID_SELF)TrackDrag(*drag);
 }
-// A caption press turned into a top-edge resize (see BeginDrag).
-struct Regrab {HWND window{};ULONGLONG until{};};
+// Where the pointer rested with no button down, newest first, each with the
+// time it got there: the hover timer looks every 50 ms. Windows' own history
+// does not know every device's moves (none in Windows Sandbox).
+std::vector<snap::Step> rests;
+void WatchPointer(){
+    POINT p{};
+    if((GetAsyncKeyState(VK_LBUTTON)|GetAsyncKeyState(VK_RBUTTON))&0x8000||!GetCursorPos(&p))return;
+    if(!rests.empty()&&rests[0].at.x==p.x&&rests[0].at.y==p.y)return;
+    rests.insert(rests.begin(),{p,GetTickCount()});
+    if(rests.size()>8)rests.pop_back();
+}
+// Where the pointer has been in the last moments, newest first. The press is
+// reported late (a busy window, a busy PC), and a quick hand has moved on by
+// then; `at` gets the place at `when`, the time of the report, and `pressed`
+// the place where the button went down (see snap::PressPoint).
+std::vector<POINT> PointerPath(DWORD when,POINT& at,POINT& pressed){
+    std::vector<POINT> path;
+    GetCursorPos(&at);path.push_back(at);
+    MOUSEMOVEPOINT from{},trail[64]{};from.x=at.x&0xFFFF;from.y=at.y&0xFFFF;
+    const int count=GetMouseMovePointsEx(sizeof(from),&from,trail,64,GMMP_USE_DISPLAY_POINTS);
+    std::vector<snap::Step> before;
+    for(int i=0;i<count;++i){
+        // Positions left of or above the primary display come as 16-bit values.
+        const POINT p{static_cast<short>(trail[i].x&0xFFFF),static_cast<short>(trail[i].y&0xFFFF)};
+        path.push_back(p);
+        if(when-trail[i].time>=0x80000000u)continue;
+        if(before.empty())at=p;
+        before.push_back({p,trail[i].time});
+        // The first one this old is where the pointer rested since.
+        if(when-trail[i].time>700)break;
+    }
+    if(before.empty()){
+        before.push_back({at,when});
+        for(const auto& r:rests){
+            if(when-r.time>=0x80000000u)continue;
+            path.push_back(r.at);before.push_back(r);
+            if(when-r.time>700)break;
+        }
+    }
+    pressed=snap::PressPoint(before,when,{GetSystemMetrics(SM_CXDRAG),GetSystemMetrics(SM_CYDRAG)});
+    return path;
+}
+// The edges the cursor Windows shows can size; 0 for any other cursor. The
+// cursor is Windows' own answer to what the press grabbed: asking the window
+// again (WM_NCHITTEST) is off by a pixel at the border, and by as much as the
+// pointer has moved since.
+unsigned CursorEdges(){
+    static const std::pair<HCURSOR,unsigned> shapes[]={
+        {LoadCursor(nullptr,IDC_SIZENS),snap::TopEdge|snap::BottomEdge},{LoadCursor(nullptr,IDC_SIZEWE),snap::LeftEdge|snap::RightEdge},
+        {LoadCursor(nullptr,IDC_SIZENWSE),15u},{LoadCursor(nullptr,IDC_SIZENESW),15u}};
+    CURSORINFO cursor{sizeof(cursor)};
+    if(GetCursorInfo(&cursor)&&(cursor.flags&CURSOR_SHOWING))for(const auto& [shape,edges]:shapes)if(shape==cursor.hCursor)return edges;
+    return 0;
+}
+bool ButtonDown(){return (GetAsyncKeyState(GetSystemMetrics(SM_SWAPBUTTON)?VK_RBUTTON:VK_LBUTTON)&0x8000)!=0;}
+// A press on the caption just under a shared row line. Windows' own divider
+// resizes anywhere on its 16 px band, half of which is the lower window's
+// caption here. Once the pointer moves up or down from there, the move is
+// cancelled and Windows sizes the top edge instead; a click, a double click
+// and a drag to the side stay with the caption.
+constexpr UINT_PTR kRegrabTimer=6;
+struct Regrab {HWND window{};POINT press{};Bounds start;ULONGLONG at{};bool asked{};};
 Regrab regrab;
-LRESULT HitAt(HWND h,POINT p){
-    DWORD_PTR hit{};
-    return SendMessageTimeoutW(h,WM_NCHITTEST,0,MAKELPARAM(p.x,p.y),SMTO_ABORTIFHUNG,100,&hit)?static_cast<LRESULT>(hit):HTNOWHERE;
+bool InMoveSize(HWND h){GUITHREADINFO info{sizeof(info)};return GetGUIThreadInfo(GetWindowThreadProcessId(h,nullptr),&info)&&(info.flags&GUI_INMOVESIZE);}
+void RegrabTick(){
+    auto done=[]{KillTimer(mainWindow,kRegrabTimer);regrab={};};
+    const ULONGLONG now=GetTickCount64();
+    if(!IsWindow(regrab.window)){done();return;}
+    if(regrab.asked){
+        // Windows takes over with the sizing loop and ends it at the release.
+        // One that began just after the release would wait for a click: end it.
+        if(ButtonDown()){regrab.at=now;return;}
+        if(now-regrab.at<250)return;
+        if(InMoveSize(regrab.window)){PostMessage(regrab.window,WM_CANCELMODE,0,0);Note("regrab ended after release");}
+        done();return;
+    }
+    POINT p{};GetCursorPos(&p);
+    const LONG across=std::abs(p.x-regrab.press.x),down=std::abs(p.y-regrab.press.y);
+    if(!ButtonDown()||(drag&&drag->window==regrab.window&&drag->sizing)||(across>=3&&across>down)){done();return;}
+    if(down<3)return;
+    const Regrab r=regrab;
+    DWORD_PTR ignored{};SendMessageTimeout(r.window,WM_CANCELMODE,0,0,SMTO_ABORTIFHUNG,100,&ignored);
+    if(!ButtonDown()){done();return;}
+    if(!At(r.window,r.start.frame))SetWindowPos(r.window,nullptr,r.start.outer.left,r.start.outer.top,Width(r.start.outer),Height(r.start.outer),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+    PostMessage(r.window,WM_SYSCOMMAND,SC_SIZE|WMSZ_TOP,MAKELPARAM(r.press.x,r.press.y));
+    regrab.asked=true;regrab.at=now;
 }
 // The edge of a window in the layout is being dragged: find the tiles on its
-// inner lines and track its frame until the drag ends.
-void BeginDrag(HWND window){
+// inner lines and track its frame until the drag ends. when: the time of
+// Windows' report.
+void BeginDrag(HWND window,DWORD when){
     EndDrag();
     Place(hover,RECT{});
-    Bounds b;
+    Bounds b;POINT pointer{},pressed{};
+    const std::vector<POINT> path=PointerPath(when,pointer,pressed);
     if(arranging||!Arrangeable(window)||IsZoomed(window)||!ReadBounds(window,b))return;
     const int tolerance=ToleranceFor(window);
-    const std::vector<Tile> tiles=LayoutTiles(window,b,tolerance);
+    std::vector<Tile> tiles=LayoutTiles(window,b,tolerance);
+    const ULONGLONG now=GetTickCount64();
+    pending.erase(std::remove_if(pending.begin(),pending.end(),[now](const Pending& p){return now>p.until;}),pending.end());
+    for(const auto& p:pending)for(auto& t:tiles)if(t.window==p.window){const RECT margin=Margin(t.bounds);t.bounds.frame=p.frame;t.bounds.outer=Outer(p.frame,margin);}
     const bool arranged=isWindowArranged&&isWindowArranged(window);
+    Drag d;d.window=window;d.margin=Margin(b);d.thickness=DividerThickness(window);
+    const LONG reach=d.thickness/2;
+    const RECT seen=b.frame;
+    const bool regrabbed=regrab.asked&&regrab.window==window;
+    if(regrabbed){b=regrab.start;d.press=regrab.press;}
+    else{
+        const auto rest=rested.find(window);
+        b.frame=snap::Rejoin(b.frame,Frames(tiles),path,reach,tolerance,rest==rested.end()?nullptr:&rest->second);
+    }
+    b.outer=Outer(b.frame,d.margin);
     if(!arranged&&!snap::Locate(b.frame,b.work,Frames(tiles),tolerance).cell)return;
-    Drag d;d.window=window;d.bounds=b;d.last=b.frame;d.margin=Margin(b);d.thickness=DividerThickness(window);
-    POINT pointer{};GetCursorPos(&pointer);
-    // What the press grabbed, as the window answers it: a border sizes those
-    // edges; the caption or the client area moves the window, which no
-    // neighbour follows. A caption grab just under a shared row line is a
-    // grab of the divider (see snap::GrabsRowLine): the move is cancelled and
-    // Windows sizes the top edge instead.
-    const LRESULT hit=regrab.window==window&&GetTickCount64()<regrab.until?HTTOP:HitAt(window,pointer);
-    regrab={};
-    d.edges=hit==HTNOWHERE?snap::EdgesAt(b.frame,pointer,d.thickness):snap::EdgesForHit(static_cast<int>(hit));
-    if(!d.edges){
-        if(hit==HTCAPTION&&snap::GrabsRowLine(b.frame,pointer,Frames(tiles),d.thickness/2,tolerance)){
-            regrab={window,GetTickCount64()+1000};
-            DWORD_PTR ignored{};SendMessageTimeoutW(window,WM_CANCELMODE,0,0,SMTO_ABORTIFHUNG,100,&ignored);
-            PostMessageW(window,WM_SYSCOMMAND,SC_SIZE|WMSZ_TOP,MAKELPARAM(pointer.x,pointer.y));
-        }
-        return;
+    d.bounds=b;d.last=d.seen=b.frame;
+    // What the press grabbed: the edge that has already left its line, or the
+    // edges at the pointer that the cursor can size.
+    const unsigned cursor=regrabbed?snap::TopEdge|snap::BottomEdge:CursorEdges();
+    if(regrabbed)d.edges=snap::TopEdge;
+    else for(LONG RECT::* const edge:{&RECT::left,&RECT::top,&RECT::right,&RECT::bottom})if(seen.*edge!=b.frame.*edge)d.edges|=snap::EdgeBit(edge);
+    if(!d.edges)d.edges=snap::EdgesAt(b.frame,pointer,reach)&(cursor?cursor:15u);
+    d.border=cursor&&d.edges;
+    if(!cursor&&window!=regrab.window&&mainWindow&&snap::GrabsRowLine(b.frame,pressed,Frames(tiles),reach,tolerance)){
+        regrab={window,pressed,b,now,false};SetTimer(mainWindow,kRegrabTimer,10,nullptr);
     }
     for(const auto& t:tiles){
         const snap::Link link=snap::Linked(b.frame,t.bounds.frame,b.work,tolerance);
@@ -571,7 +766,7 @@ void BeginDrag(HWND window){
         // The bar stops at the neighbour's minimum size, so it is asked at the
         // press (one message; Windows keeps native partners apart itself).
         SIZE minimum{1,1};
-        if(SIZE outer{};!native&&Minimum(t.window,outer))minimum={std::max(1L,outer.cx-margin.left-margin.right),std::max(1L,outer.cy-margin.top-margin.bottom)};
+        if(!native){const SIZE outer=Minimum(t.window,150);minimum={std::max(1L,outer.cx-margin.left-margin.right),std::max(1L,outer.cy-margin.top-margin.bottom)};}
         d.followers.push_back({t.window,link,t.bounds.frame,margin,t.bounds.frame,minimum,native});
     }
     if(d.followers.empty())return;
@@ -586,8 +781,8 @@ void BeginDrag(HWND window){
     }
     if(!diary.empty())LateTick(); // The last drag's second look comes early.
     diaryStart=GetTickCount64();
-    std::string line="press "+Hex(window)+" "+RectJson(b.frame)+" arranged="+std::to_string(arranged)+" hit="+std::to_string(hit)+
-        " edges="+std::to_string(d.edges)+" pointer="+std::to_string(pointer.x)+","+std::to_string(pointer.y);
+    std::string line="press "+Hex(window)+" "+RectJson(b.frame)+" arranged="+std::to_string(arranged)+" seen="+RectJson(seen)+
+        " border="+std::to_string(d.border)+" edges="+std::to_string(d.edges)+" pointer="+std::to_string(pointer.x)+","+std::to_string(pointer.y)+(d.press?" regrab="+std::to_string(d.press->y):"");
     for(const auto& f:d.followers){
         std::string members;
         for(LONG RECT::* m:f.link.edge)members+=m==&RECT::left?'l':m==&RECT::top?'t':m==&RECT::right?'r':m==&RECT::bottom?'b':'-';
@@ -622,26 +817,57 @@ void SaveSplit(const Drag& d){
         return;
     }
 }
+// The furthest a hand gets between a press and the start of the sizing loop
+// that Regrab asks for; more than that is another movement.
+constexpr LONG kRegrabSlip=96;
 // Windows ended the sizing loop: the bar goes, the neighbours jump to the
 // new edge, and they keep following while the window still catches up.
-void FinishDrag(HWND window){
+void FinishDrag(HWND window,DWORD when){
     if(!drag||drag->window!=window)return;
     HideBars();
     if(!ReadDrag(*drag)||!drag->sizing){EndDrag();return;}
+    if(drag->press){
+        // Windows sized from where the pointer was when its loop started, a
+        // little on from the press: the edge makes up for that now.
+        POINT at{},ignored{};PointerPath(when,at,ignored);
+        const RECT& start=drag->bounds.frame;
+        const LONG lowest=start.bottom-(Minimum(window,150).cy-drag->margin.top-drag->margin.bottom);
+        const LONG top=std::min(start.top+at.y-drag->press->y,lowest);
+        if(std::abs(top-drag->last.top)<=kRegrabSlip){drag->aim=top;drag->last.top=top;}
+    }
     Note("release "+Since()+" "+RectJson(drag->last));
     Catch(*drag,true);
     ShowDims(*drag);
-    if(!drag->moves){SaveSplit(*drag);EndDrag();return;}
     drag->released=true;drag->releasedAt=drag->stillSince=GetTickCount64();
     if(mainWindow)SetTimer(mainWindow,kSettleTimer,30,nullptr);
 }
-// After the release: once the dragged frame has held still for 200 ms (or
-// after 3 s at most), the drag is over.
-void SettleTick(){
+// After the release: once the dragged frame has held still for a moment and
+// every window is in its place (or after 5 s at most), the drag is over.
+void SettleTick(ULONGLONG still=200){
     if(!drag||!drag->released){if(mainWindow)KillTimer(mainWindow,kSettleTimer);return;}
     const ULONGLONG now=GetTickCount64();
-    if(ReadDrag(*drag))Catch(*drag,false);
-    if(now-drag->stillSince>=200||now-drag->releasedAt>=3000){SaveSplit(*drag);EndDrag();}
+    const bool there=ReadDrag(*drag)&&!Left(drag->window);
+    // Windows sizes its own partners along; one that it left behind is placed
+    // once the dragged window rests.
+    if(there)Catch(*drag,now-drag->stillSince>=std::min(still,100ull));
+    if((now-drag->stillSince>=still&&(!there||Landed(*drag)))||now-drag->releasedAt>=5000){SaveSplit(*drag);EndDrag();}
+}
+// A snap right after a drag keeps the drag's split and lets its windows land
+// first: a neighbour still on its way would give the snap its old column.
+void LandDrag(){
+    ULONGLONG until=GetTickCount64()+3*kPatience;
+    auto wait=[&]{Pump();Idle();return !stopping&&GetTickCount64()<until;};
+    // A busy window ends its sizing loop, and takes its last step, only after
+    // the button is up.
+    while(drag&&!drag->released&&InMoveSize(drag->window)&&!ButtonDown()&&wait());
+    // The loop can be over before Windows' word of it arrives.
+    if(drag&&!drag->released&&!InMoveSize(drag->window))FinishDrag(drag->window,GetTickCount());
+    until=GetTickCount64()+kPatience;
+    while(drag&&drag->released&&wait())SettleTick(60);
+    if(drag&&drag->released)SaveSplit(*drag);
+    EndDrag();
+    while(!stopping&&GetTickCount64()<until&&std::any_of(pending.begin(),pending.end(),[](const Pending& p){return !Left(p.window)&&!At(p.window,p.frame);})){Pump();Idle();}
+    pending.clear();
 }
 // The dim: 40% grey for 120 ms, then gone over 100 ms.
 void DimTick(){
@@ -659,6 +885,7 @@ void DimTick(){
 struct Hover {POINT at{};ULONGLONG since{};RECT strip{};bool read{};};
 Hover hovering;
 void HoverTick(){
+    WatchPointer();
     if(drag||arranging){Place(hover,RECT{});return;}
     CURSORINFO cursor{sizeof(cursor)};
     static const HCURSOR acrossCursor=LoadCursor(nullptr,IDC_SIZEWE),downCursor=LoadCursor(nullptr,IDC_SIZENS);
@@ -690,10 +917,13 @@ void HoverTick(){
     }
     if(now-hovering.since>=150)Place(hover,hovering.strip);
 }
-void CALLBACK ResizeEvent(HWINEVENTHOOK,DWORD event,HWND h,LONG object,LONG child,DWORD,DWORD){
+void CALLBACK ResizeEvent(HWINEVENTHOOK,DWORD event,HWND h,LONG object,LONG child,DWORD,DWORD when){
     if(object!=OBJID_WINDOW||child!=CHILDID_SELF||stopping)return;
-    if(event==EVENT_SYSTEM_MOVESIZESTART)BeginDrag(h);
-    else if(event==EVENT_SYSTEM_MOVESIZEEND)FinishDrag(h);
+    if(event==EVENT_SYSTEM_MOVESIZESTART)BeginDrag(h,when);
+    else if(event==EVENT_SYSTEM_MOVESIZEEND){
+        FinishDrag(h,when);
+        if(Bounds b;!drag&&ReadBounds(h,b))Rest(h,b.frame);
+    }
 }
 // Waits up to half a second for the window to reach a state.
 template<class Done> bool WaitFor(HWND h,Done done) {
@@ -718,8 +948,7 @@ bool Restore(HWND h) {
 }
 bool MoveFrame(HWND h, RECT wanted, Bounds& actual,bool keepArranged=false) {
     if ((!keepArranged&&!Restore(h)) || !ReadBounds(h,actual)) return false;
-    SIZE minimum;
-    if (!Minimum(h,minimum)) return false;
+    const SIZE minimum=Minimum(h);
     long extraX=Width(actual.outer)-Width(actual.frame), extraY=Height(actual.outer)-Height(actual.frame);
     if (Width(wanted)+extraX<minimum.cx || Height(wanted)+extraY<minimum.cy) {
         long width=std::max(Width(wanted),minimum.cx-extraX);
@@ -743,7 +972,8 @@ bool MoveFrame(HWND h, RECT wanted, Bounds& actual,bool keepArranged=false) {
         const RECT out=Outer(wanted,Margin(actual));
         if (!SetWindowPos(h,nullptr,out.left,out.top,Width(out),Height(out),
             SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS|SWP_NOOWNERZORDER)) return false;
-        ULONGLONG deadline=GetTickCount64()+220;
+        // A busy window takes the last request as late as it answers.
+        ULONGLONG deadline=GetTickCount64()+(attempt<2?220:kPatience);
         do {
             Pump();
             if (!ReadBounds(h,actual)) return false;
@@ -965,13 +1195,16 @@ LRESULT CALLBACK WindowProc(HWND h, UINT message, WPARAM w, LPARAM l) {
         if(!arranging&&!requests.empty()){
             Request next=requests.front();requests.pop_front();
             arranging=true;
-            if(!(next.assist?CloseAssistFor(next.target):InputReady(next.target)))MessageBeep(MB_ICONWARNING);
-            else{
-                EndDrag();
+            const ULONGLONG started=GetTickCount64();
+            if(!(next.assist?CloseAssistFor(next.target):InputReady(next.target))){
+                lastError=L"The window was no longer in front.";NoteFailedSnap(next.target.window,static_cast<int>(next.action),started);MessageBeep(MB_ICONWARNING);
+            }else{
                 FastTimer fast;bool besideTile=false;snapping=next.target.window;
-                if(!Apply(next.target.window,next.action,false,&next.target,&besideTile))MessageBeep(MB_ICONWARNING);
+                LandDrag();
+                if(!Apply(next.target.window,next.action,false,&next.target,&besideTile)){NoteFailedSnap(next.target.window,static_cast<int>(next.action),started);MessageBeep(MB_ICONWARNING);}
                 else{
                     lastSnapped=next.target.window;lastSnappedAt=GetTickCount64();
+                    if(Bounds b;ReadBounds(lastSnapped,b))Rest(lastSnapped,b.frame);
                     if(besideTile){assistDeadline=lastSnappedAt+2000;nextEscape=assistClosedAt=0;SetTimer(h,kAssistTimer,25,nullptr);}
                 }
             }
@@ -995,14 +1228,15 @@ LRESULT CALLBACK WindowProc(HWND h, UINT message, WPARAM w, LPARAM l) {
         else if(w==kDimTimer)DimTick();
         else if(w==kSettleTimer)SettleTick();
         else if(w==kLateTimer)LateTick();
+        else if(w==kRegrabTimer)RegrabTick();
         return 0;
     case WM_CLOSE: return 0; // Not a stop request; see patch::SnapStopMessage.
     case WM_DESTROY: stopping=true;requests.clear();EndDrag();
-        for(UINT_PTR timer:{kAssistTimer,kHoverTimer,kDimTimer,kLateTimer})KillTimer(h,timer);
+        for(UINT_PTR timer:{kAssistTimer,kHoverTimer,kDimTimer,kLateTimer,kRegrabTimer})KillTimer(h,timer);
         FlushDiary();
         DestroyOverlays();
         UnregisterKeys(h);PostQuitMessage(0);return 0;
-    case WM_DISPLAYCHANGE: states.clear();EndDrag();return 0;
+    case WM_DISPLAYCHANGE: states.clear();EndDrag();rested.clear();return 0;
     }
     return DefWindowProc(h,message,w,l);
 }
@@ -1168,8 +1402,9 @@ int WINAPI wWinMain(HINSTANCE instance,HINSTANCE,PWSTR,int) {
         if(args[0]==L"--apply"&&args.size()==3) {
             Action action;wchar_t* end{};auto value=wcstoull(args[2].c_str(),&end,0);
             if(!ParseAction(args[1],action)||!end||*end||!value)return 2;
-            FastTimer fast;
+            FastTimer fast;const ULONGLONG started=GetTickCount64();
             bool ok=Apply(reinterpret_cast<HWND>(static_cast<uintptr_t>(value)),action);
+            if(!ok)NoteFailedSnap(reinterpret_cast<HWND>(static_cast<uintptr_t>(value)),static_cast<int>(action),started);
             ClearTargetMarkers();Output(ok?"{\"success\":true}\n":"{\"success\":false}\n");return ok?0:1;
         }
         return 2;

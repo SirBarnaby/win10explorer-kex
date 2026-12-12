@@ -121,8 +121,38 @@ int wmain(int argc,wchar_t** argv){
         snap::EdgesAt(bottomRight,POINT{800,600},8)==0&&snap::EdgesAt(bottomRight,POINT{800,380},8)==0);
     check("left_fills_up_to_right_third_whatever_the_remembered_split",same(snap::Place(RECT{0,0,1920,1040},-1,0,{RECT{1280,0,1920,1040}},3,3333,nullptr),RECT{0,0,1280,1040})&&
         same(snap::Place(RECT{0,0,1920,1040},-1,0,{RECT{1280,0,1920,1040}},3,6667,nullptr),RECT{0,0,1280,1040}));
-    check("hit_codes_size_their_edges",snap::EdgesForHit(12)==snap::TopEdge&&snap::EdgesForHit(15)==snap::BottomEdge&&
-        snap::EdgesForHit(17)==(snap::BottomEdge|snap::RightEdge)&&snap::EdgesForHit(2)==0&&snap::EdgesForHit(1)==0);
+    // The invisible border, read at rest and while the window moves.
+    check("border_at_rest_is_kept",same(snap::BorderMargin(RECT{7,0,7,7},8),RECT{7,0,7,7})&&same(snap::BorderMargin(RECT{0,0,0,0},8),RECT{0,0,0,0})&&same(snap::BorderMargin(RECT{8,1,8,7},8),RECT{8,1,8,7}));
+    check("border_ignores_lagging_bottom",same(snap::BorderMargin(RECT{7,0,7,-5},8),RECT{7,0,7,7})&&same(snap::BorderMargin(RECT{7,0,7,257},8),RECT{7,0,7,7}));
+    check("border_ignores_lagging_top",same(snap::BorderMargin(RECT{7,250,7,7},8),RECT{7,0,7,7})&&same(snap::BorderMargin(RECT{7,-12,7,7},8),RECT{7,0,7,7}));
+    check("border_tells_lagging_top_from_maximized",same(snap::BorderMargin(RECT{7,6,7,7},8),RECT{7,0,7,7})&&same(snap::BorderMargin(RECT{8,8,8,8},8,true),RECT{8,8,8,8}));
+    check("border_ignores_lagging_column_edge",same(snap::BorderMargin(RECT{19,0,7,7},8),RECT{7,0,7,7})&&same(snap::BorderMargin(RECT{7,0,-30,7},8),RECT{7,0,7,7}));
+    check("border_falls_back_when_all_lag",same(snap::BorderMargin(RECT{60,30,-46,90},8),RECT{7,0,7,7}));
+    // A drag read late: the edge goes back to the line the pointer pressed.
+    const std::vector<POINT> pressed{{800,300},{800,360},{800,401}};
+    check("late_bottom_edge_rejoins_line",same(snap::Rejoin(RECT{600,0,1000,300},{leftHalf,bottomRight},pressed,8,10),topRight));
+    check("late_top_edge_rejoins_line",same(snap::Rejoin(RECT{600,300,1000,800},{leftHalf,topRight},pressed,8,10),bottomRight));
+    check("edge_on_its_line_stays",same(snap::Rejoin(RECT{600,0,1000,396},{leftHalf,bottomRight},pressed,8,10),RECT{600,0,1000,396}));
+    check("edge_pressed_elsewhere_stays",same(snap::Rejoin(RECT{600,0,1000,300},{leftHalf,bottomRight},{{800,300}},8,10),RECT{600,0,1000,300})&&
+        same(snap::Rejoin(RECT{600,0,1000,300},{leftHalf,bottomRight},{{300,401}},8,10),RECT{600,0,1000,300}));
+    check("late_edge_rejoins_where_the_window_rested",same(snap::Rejoin(RECT{600,0,1000,300},{leftHalf,bottomRight},{},8,10,&topRight),topRight)&&
+        same(snap::Rejoin(RECT{600,0,1000,300},{leftHalf,bottomRight},{},8,10),RECT{600,0,1000,300}));
+    const RECT restedElsewhere{600,0,1000,500},movedSideways{560,0,960,300};
+    check("another_rest_place_rejoins_nothing",same(snap::Rejoin(RECT{600,0,1000,300},{leftHalf,bottomRight},{},8,10,&restedElsewhere),RECT{600,0,1000,300})&&
+        same(snap::Rejoin(movedSideways,{bottomRight},{},8,10,&topRight),movedSideways));
+    check("late_column_edge_rejoins_line",same(snap::Rejoin(RECT{0,0,480,800},{topRight,bottomRight},{{480,200},{598,200}},8,10),leftHalf));
+    // The opposite edge never takes part in an edge drag.
+    check("jumped_opposite_edge_is_a_resize",snap::Sheared(topRight,RECT{600,250,1000,480},snap::BottomEdge)&&!snap::Sheared(topRight,RECT{600,80,1000,480},snap::BottomEdge)&&
+        !snap::Sheared(topRight,RECT{640,250,960,480},snap::BottomEdge)&&!snap::Sheared(topRight,RECT{600,250,1000,480},0));
+    check("only_grabbed_edges_are_taken",same(snap::Project(topRight,RECT{600,250,1000,480},snap::BottomEdge),RECT{600,0,1000,480})&&
+        same(snap::Project(bottomRight,RECT{600,300,1000,700},snap::TopEdge),RECT{600,300,1000,800}));
+    // Newest first: the report comes after the pointer left the drag rectangle.
+    auto pressAt=[](const std::vector<snap::Step>& trail){return snap::PressPoint(trail,1000,SIZE{4,4});};
+    auto at=[](POINT p,long x,long y){return p.x==x&&p.y==y;};
+    check("press_is_where_the_pointer_rested",at(pressAt({{{800,424},1000},{{800,408},700},{{800,350},690}}),800,408)&&
+        at(pressAt({{{800,413},1000},{{800,412},992},{{800,410},984},{{800,408},300},{{790,380},290}}),800,408));
+    check("press_reported_at_once_is_the_pointer",at(pressAt({{{800,405},600},{{800,401},590},{{800,390},580}}),800,405));
+    check("rest_outside_the_drag_rectangle_is_no_press",at(pressAt({{{800,420},1000},{{800,414},995},{{800,405},100}}),800,414)&&at(pressAt({}),0,0));
     check("caption_under_row_line_grabs_it",snap::GrabsRowLine(bottomRight,POINT{800,405},{topRight},8,3)&&
         !snap::GrabsRowLine(bottomRight,POINT{800,420},{topRight},8,3)&&!snap::GrabsRowLine(bottomRight,POINT{800,405},{},8,3)&&
         !snap::GrabsRowLine(bottomRight,POINT{800,395},{topRight},8,3));

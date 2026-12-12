@@ -22,8 +22,11 @@
 - Touchpad snapping: Up or Down right after a side snap works the first time. Windows' window picker used to take the swipe; now the swipe closes it and moves the window that was just snapped.
 - Touchpad snapping: the bar between a top and a bottom window (and between windows Windows did not snap) looks and moves like Windows' own: a faint dark strip when you rest the pointer on the edge, a black bar with a grip while you drag, the space left behind darkened, and on release the other window jumps to the new edge under a short grey flash.
 - Touchpad snapping: dragging the line between two windows stops where the other window reaches its smallest size, as Windows' own divider does, so a long drag no longer leaves the windows overlapping (a folder window cannot get shorter than its Ribbon and address bar). The grip on the bar now matches Windows' exactly.
-- Touchpad snapping: grabbing the line between a top and a bottom window always resizes both, as anywhere on Windows' own divider. A grab a few pixels under the line used to catch the lower window's title bar, so Windows moved that window off its place (it came loose and got shorter) instead of resizing.
-- Touchpad snapping: a long drag of the bar between a top and a bottom window no longer loses track. A slow window such as a busy folder can still be catching up when you let go; the other window now keeps following until it has settled.
+- Touchpad snapping: grabbing the line between a top and a bottom window resizes both, as anywhere on Windows' own divider. A drag up or down from a few pixels under the line used to catch the lower window's title bar, so Windows moved that window off its place (it came loose and got shorter) instead of resizing. A click there, and a drag to the side, still belong to the title bar.
+- Touchpad snapping: two windows that share a line meet after every drag of it. The window's border was sometimes measured while the window was moving and came out wrong, which left the other window too short, too long or off its edge; it is now measured so that motion cannot change it. An edge that jumps away during a drag goes back to its place on release.
+- Touchpad snapping: quick drags right after each other, and long drags to the edge of the screen and back, keep both windows on the line. A busy window is asked again until it has taken its place, and the line never goes past a window's real smallest size.
+- Touchpad snapping: a snap waits for a busy window (up to a second) instead of giving up on it.
+- Touchpad snapping: a swipe right after you let go of a divider uses the new divider place, and that place is remembered. It could still use the old one while the other window was catching up.
 
 ## 0.1.1 (15 November 2026)
 

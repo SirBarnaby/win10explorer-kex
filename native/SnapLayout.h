@@ -79,8 +79,31 @@ void AddBars(Bars& bars,const RECT& dragged,const RECT& other,const Link& link,L
 // The edges of `frame` within `reach` of `point`: the edges a press there
 // grabs.
 unsigned EdgesAt(const RECT& frame,POINT point,LONG reach);
-// The edges a WM_NCHITTEST code sizes (HTLEFT..HTBOTTOMRIGHT); 0 for anything else.
-unsigned EdgesForHit(int hit);
+// The invisible resize border around a window's visible frame, per side, from
+// a reading that may have been taken while the window moved: DWM's frame then
+// trails the window rectangle, and the moving side reads too wide or too
+// narrow by a step. Left, right and bottom are the same width, so the width
+// two of them agree on is the border; the top has none unless the window is
+// maximized. `limit` is the widest real border at the window's DPI.
+RECT BorderMargin(const RECT& read,LONG limit,bool maximized=false);
+// The frame the dragged window had at the press, when it was read late and
+// its edge had already left the line it shares with a tile: the edge goes
+// back to a tile's line that the pointer was on (`path`, its last positions),
+// or that it was on when the window last rested (`rest`, when known) with its
+// other edges where they are now. At most one edge changes.
+RECT Rejoin(const RECT& frame,const std::vector<RECT>& tiles,const std::vector<POINT>& path,LONG reach,int tolerance,const RECT* rest=nullptr);
+// Whether `now` is a resize by `edges` in which the opposite edge jumped too:
+// the other axis is where it was, and the size changed (a move keeps it).
+bool Sheared(const RECT& start,const RECT& now,unsigned edges,int tolerance=2);
+// `start` with only the grabbed `edges` taken from `now`.
+RECT Project(const RECT& start,const RECT& now,unsigned edges);
+// Where the button went down, from the pointer's last positions (newest
+// first, the first being the one at the report, `when`). Windows reports a
+// caption drag only once the pointer has left the drag rectangle around the
+// press (`slack` px each way), so the press is the place it rested longest
+// among those whose later positions all stayed within that rectangle.
+struct Step {POINT at;DWORD time;};
+POINT PressPoint(const std::vector<Step>& trail,DWORD when,SIZE slack);
 // Whether `point` lies on the caption just under a shared row line: within
 // `reach` below the frame's top, where another frame's bottom meets it.
 // Windows' own divider is a 16 px band that resizes anywhere on it; under a

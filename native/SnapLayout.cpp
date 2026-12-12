@@ -211,13 +211,56 @@ unsigned EdgesAt(const RECT& frame,POINT point,LONG reach){
     if(across&&std::abs(point.y-frame.bottom)<=reach)edges|=BottomEdge;
     return edges;
 }
-unsigned EdgesForHit(int hit){
-    switch(hit){
-    case 10:return LeftEdge;case 11:return RightEdge;case 12:return TopEdge;
-    case 13:return TopEdge|LeftEdge;case 14:return TopEdge|RightEdge;
-    case 15:return BottomEdge;case 16:return BottomEdge|LeftEdge;case 17:return BottomEdge|RightEdge;
-    default:return 0;
+RECT BorderMargin(const RECT& read,LONG limit,bool maximized){
+    auto real=[&](LONG v){return v>=0&&v<=limit;};
+    LONG border=limit>0?limit-1:0; // Windows' own: one less than the sizing border.
+    if(real(read.left)&&(Close(read.left,read.right,1)||Close(read.left,read.bottom,1)))border=read.left;
+    else if(real(read.right)&&Close(read.right,read.bottom,1))border=read.right;
+    auto side=[&](LONG v){return Close(v,border,1)?v:border;};
+    return {side(read.left),Close(read.top,0,1)||(maximized&&Close(read.top,border,1))?read.top:0,side(read.right),side(read.bottom)};
+}
+RECT Rejoin(const RECT& frame,const std::vector<RECT>& tiles,const std::vector<POINT>& path,LONG reach,int tolerance,const RECT* rest){
+    RECT best=frame;LONG nearest=0;
+    for(const auto edge:{&RECT::left,&RECT::top,&RECT::right,&RECT::bottom}){
+        const bool column=edge==&RECT::left||edge==&RECT::right;
+        const auto facing=edge==&RECT::left?&RECT::right:edge==&RECT::right?&RECT::left:edge==&RECT::top?&RECT::bottom:&RECT::top;
+        const auto low=column?&RECT::top:&RECT::left,high=column?&RECT::bottom:&RECT::right;
+        auto beside=[&](const RECT& t){return Overlap(t.*low,t.*high,frame.*low,frame.*high)*2>=std::min(t.*high-t.*low,frame.*high-frame.*low);};
+        // An edge that still meets a tile has not moved.
+        if(std::any_of(tiles.begin(),tiles.end(),[&](const RECT& t){return beside(t)&&Close(t.*facing,frame.*edge,tolerance);}))continue;
+        for(const auto& t:tiles){
+            const LONG line=t.*facing,gap=std::abs(line-frame.*edge);
+            RECT back=frame;back.*edge=line;
+            if(!beside(t)||Width(back)<=0||Height(back)<=0||(nearest&&gap>=nearest))continue;
+            const bool rested=rest&&Close(rest->left,back.left,tolerance)&&Close(rest->top,back.top,tolerance)&&Close(rest->right,back.right,tolerance)&&Close(rest->bottom,back.bottom,tolerance);
+            if(!rested&&!std::any_of(path.begin(),path.end(),[&](const POINT& p){const LONG across=column?p.x:p.y,along=column?p.y:p.x;
+                return std::abs(across-line)<=reach&&along>=std::max(t.*low,frame.*low)&&along<std::min(t.*high,frame.*high);}))continue;
+            best=back;nearest=gap;
+        }
     }
+    return best;
+}
+bool Sheared(const RECT& start,const RECT& now,unsigned edges,int tolerance){
+    const bool rows=(edges&(TopEdge|BottomEdge))!=0,columns=(edges&(LeftEdge|RightEdge))!=0;
+    if(rows==columns)return false;
+    return rows?Close(now.left,start.left,tolerance)&&Close(now.right,start.right,tolerance)&&!Close(Height(now),Height(start),tolerance)
+               :Close(now.top,start.top,tolerance)&&Close(now.bottom,start.bottom,tolerance)&&!Close(Width(now),Width(start),tolerance);
+}
+RECT Project(const RECT& start,const RECT& now,unsigned edges){
+    RECT r=start;
+    for(const auto edge:{&RECT::left,&RECT::top,&RECT::right,&RECT::bottom})if(edges&EdgeBit(edge))r.*edge=now.*edge;
+    return r;
+}
+POINT PressPoint(const std::vector<Step>& trail,DWORD when,SIZE slack){
+    if(trail.empty())return {};
+    POINT best=trail[0].at;DWORD rest=when-trail[0].time;
+    for(size_t i=1;i<trail.size();++i){
+        const POINT at=trail[i].at;
+        if(!std::all_of(trail.begin()+1,trail.begin()+static_cast<std::ptrdiff_t>(i),[&](const Step& s){return std::abs(s.at.x-at.x)<=slack.cx&&std::abs(s.at.y-at.y)<=slack.cy;}))break;
+        const DWORD stayed=trail[i-1].time-trail[i].time;
+        if(stayed>rest){rest=stayed;best=at;}
+    }
+    return best;
 }
 bool GrabsRowLine(const RECT& frame,POINT point,const std::vector<RECT>& others,LONG reach,int tolerance){
     if(point.x<frame.left||point.x>=frame.right||point.y<frame.top||point.y>frame.top+reach)return false;
