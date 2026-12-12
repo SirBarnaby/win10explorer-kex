@@ -14,19 +14,6 @@ $evidence=Join-Path $PSScriptRoot 'evidence\native-v2'
 $report=Join-Path $evidence 'mvp-setup.json'
 $process=Start-Process -FilePath $SetupPath -ArgumentList @('--self-test',('"'+$report+'"')) -WindowStyle Hidden -Wait -PassThru
 if($process.ExitCode){throw 'The MVP setup checks failed.'}
-# The setup's support check pins the same component images as the runtime
-# (native/HeaderIntegration.cpp). Drift would let setup install where tabs cannot load.
-$source=Join-Path $PSScriptRoot 'native'
-function Get-PinnedBytes([string]$File,[string]$Pattern){
- $match=[regex]::Match((Get-Content -LiteralPath (Join-Path $source $File) -Raw),$Pattern)
- if(-not $match.Success){throw "The pinned hash is missing from ${File}: $Pattern"}
- ($match.Groups[1].Value -replace '\s','').ToLowerInvariant()
-}
-foreach($pin in @(@('RibbonImage','ribbonHash'),@('ThemeImage','themeHash'))){
- $setupPin=Get-PinnedBytes 'MvpSetup.cpp' ('constexpr Sha256 '+$pin[0]+'\{([^}]*)\}')
- $runtimePin=Get-PinnedBytes 'HeaderIntegration.cpp' ('constexpr BYTE '+$pin[1]+'\[\]=\{([^}]*)\}')
- if($setupPin-ne $runtimePin){throw "Setup $($pin[0]) differs from the runtime $($pin[1])."}
-}
 # One flipped byte inside an embedded file must fail the setup's own integrity
 # check. The licence text is embedded verbatim, so it is easy to find.
 $latin=[Text.Encoding]::GetEncoding(28591)

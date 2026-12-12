@@ -1,6 +1,7 @@
 #include "Patch.h"
 #include "LegacyMigration.h"
 #include "MvpHostProtocol.h"
+#include "ImagePins.h"
 #include <bcrypt.h>
 #include <commctrl.h>
 #include <shellapi.h>
@@ -187,16 +188,14 @@ bool ParseSha256(const char* text,Sha256& digest) {
     for(size_t i=0;i<digest.size();++i){const int high=nibble(text[2*i]),low=nibble(text[2*i+1]);if(high<0||low<0)return false;digest[i]=static_cast<BYTE>(high*16+low);}return true;
 }
 // What this PC gets, from the images ExplorerTabs.dll verifies before it hooks
-// anything. Keep these equal to ribbonHash/themeHash in HeaderIntegration.cpp.
+// anything (ImagePins.h).
 enum class Support {Build,Image,Row,Caption};
-constexpr Sha256 RibbonImage{0x94,0x1d,0xcf,0xcd,0x96,0xb3,0xd9,0x79,0x99,0x45,0xa5,0xab,0x1b,0x4d,0x4b,0x7d,0x68,0x59,0x68,0x2a,0x0a,0xf9,0xdf,0x38,0x22,0x35,0x68,0xd7,0xf3,0xc4,0x6a,0x2f};
-constexpr Sha256 ThemeImage{0x85,0xe2,0x67,0x87,0x28,0x2d,0x70,0xd2,0x03,0x02,0x6e,0x39,0x32,0x42,0xa8,0x61,0x6c,0xfd,0x83,0x2d,0x4e,0x68,0xdb,0x46,0x61,0x51,0x30,0x1b,0x60,0x63,0xaf,0x4e};
 Support DetectSupport() {
     if(!patch::SupportedWindows())return Support::Build;
     wchar_t system[MAX_PATH]{};const UINT length=GetSystemDirectoryW(system,MAX_PATH);if(!length||length>=MAX_PATH)return Support::Image;
     Sha256 digest{};
-    if(const std::wstring ribbon=Join(system,L"UIRibbon.dll");!Hash(nullptr,0,&ribbon,digest)||digest!=RibbonImage)return Support::Image;
-    const std::wstring theme=Join(system,L"uxtheme.dll");return Hash(nullptr,0,&theme,digest)&&digest==ThemeImage?Support::Caption:Support::Row;
+    if(const std::wstring ribbon=Join(system,L"UIRibbon.dll");!Hash(nullptr,0,&ribbon,digest)||digest!=pins::Ribbon)return Support::Image;
+    const std::wstring theme=Join(system,L"uxtheme.dll");return Hash(nullptr,0,&theme,digest)&&pins::KnownTheme(digest)?Support::Caption:Support::Row;
 }
 const wchar_t* SupportText(Support support) {
     switch(support){

@@ -1,4 +1,5 @@
 #include "HeaderIntegration.h"
+#include "ImagePins.h"
 #include "vendor/minhook/include/MinHook.h"
 #include <bcrypt.h>
 #include <dwmapi.h>
@@ -42,15 +43,14 @@ HMODULE themeModule{};
 void* beginTarget{};
 void* endTarget{};
 bool themeReady{},hooksCreated{};
-constexpr BYTE ribbonHash[]={0x94,0x1d,0xcf,0xcd,0x96,0xb3,0xd9,0x79,0x99,0x45,0xa5,0xab,0x1b,0x4d,0x4b,0x7d,0x68,0x59,0x68,0x2a,0x0a,0xf9,0xdf,0x38,0x22,0x35,0x68,0xd7,0xf3,0xc4,0x6a,0x2f};
-constexpr BYTE themeHash[]={0x85,0xe2,0x67,0x87,0x28,0x2d,0x70,0xd2,0x03,0x02,0x6e,0x39,0x32,0x42,0xa8,0x61,0x6c,0xfd,0x83,0x2d,0x4e,0x68,0xdb,0x46,0x61,0x51,0x30,0x1b,0x60,0x63,0xaf,0x4e};
 
-bool Image(HMODULE library,const BYTE (&expected)[32],std::vector<BYTE>* image=nullptr) {
+// The SHA-256 of a loaded module's file, and optionally its bytes.
+bool Image(HMODULE library,pins::Sha256& digest,std::vector<BYTE>* image=nullptr) {
     wchar_t path[32768]{};
     if(!library||!GetModuleFileNameW(library,path,32768))return false;
     HANDLE file=CreateFileW(path,GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,0,nullptr);
     if(file==INVALID_HANDLE_VALUE)return false;
-    BCRYPT_ALG_HANDLE algorithm{};BCRYPT_HASH_HANDLE hash{};BYTE digest[32]{},buffer[65536];DWORD bytes{};
+    BCRYPT_ALG_HANDLE algorithm{};BCRYPT_HASH_HANDLE hash{};BYTE buffer[65536];DWORD bytes{};
     bool ok=BCryptOpenAlgorithmProvider(&algorithm,BCRYPT_SHA256_ALGORITHM,nullptr,0)>=0&&
         BCryptCreateHash(algorithm,&hash,nullptr,0,nullptr,0,0)>=0;
     while(ok){
@@ -59,11 +59,11 @@ bool Image(HMODULE library,const BYTE (&expected)[32],std::vector<BYTE>* image=n
         if(image)image->insert(image->end(),buffer,buffer+bytes);
         ok=BCryptHashData(hash,buffer,bytes,0)>=0;
     }
-    if(ok)ok=BCryptFinishHash(hash,digest,sizeof(digest),0)>=0;
+    if(ok)ok=BCryptFinishHash(hash,digest.data(),static_cast<ULONG>(digest.size()),0)>=0;
     if(hash)BCryptDestroyHash(hash);
     if(algorithm)BCryptCloseAlgorithmProvider(algorithm,0);
     CloseHandle(file);
-    return ok&&memcmp(digest,expected,sizeof(digest))==0;
+    return ok;
 }
 bool PristineEntry(void* target,const std::vector<BYTE>& image) {
     const auto* base=reinterpret_cast<const BYTE*>(themeModule);
@@ -176,14 +176,15 @@ bool Install() {
     if(!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS|GET_MODULE_HANDLE_EX_FLAG_PIN,
         reinterpret_cast<LPCWSTR>(&Border),&retained))return false;
     const HMODULE ribbon=GetModuleHandleW(L"UIRibbon.dll");
-    if(!ribbon||!Image(ribbon,ribbonHash))return false;
+    pins::Sha256 digest{};
+    if(!ribbon||!Image(ribbon,digest)||digest!=pins::Ribbon)return false;
     borderSlot=reinterpret_cast<PVOID*>(reinterpret_cast<BYTE*>(ribbon)+0x21a5f0+0x18);
     originalBorder=reinterpret_cast<BorderFn>(reinterpret_cast<BYTE*>(ribbon)+0x11900);
     if(*borderSlot!=reinterpret_cast<PVOID>(Border)&&
        (*borderSlot!=reinterpret_cast<PVOID>(originalBorder)||!Exchange(reinterpret_cast<PVOID>(Border),reinterpret_cast<PVOID>(originalBorder))))return false;
     themeModule=GetModuleHandleW(L"uxtheme.dll");
     std::vector<BYTE> image;
-    themeReady=Image(themeModule,themeHash,&image);
+    themeReady=Image(themeModule,digest,&image)&&pins::KnownTheme(digest);
     if(themeReady){
         beginTarget=reinterpret_cast<void*>(GetProcAddress(themeModule,"BeginBufferedPaint"));
         endTarget=reinterpret_cast<void*>(GetProcAddress(themeModule,"EndBufferedPaint"));

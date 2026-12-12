@@ -11,6 +11,7 @@
 
 **Fixed**
 
+- Tabs are back in the title bar after the December 2026 Windows 10 update (KB5134642), which replaced `uxtheme.dll`. The add-on and setup now accept both the September and the December versions of that file.
 - Selecting a file that brings a Ribbon group into the title bar (such as **Application Tools** for an .exe) no longer moves the tabs under the title bar and shifts the whole window down in a narrow window. Whether tabs sit in the title bar or under it now depends only on the window's width; when a group takes space, the tabs in the title bar narrow instead.
 - Touchpad snapping: a snap fills the space beside a snapped window whose edge you dragged, even when it is the only window on the screen, instead of leaving a gap or overlapping it. Corners keep a dragged height too.
 - Touchpad snapping: swiping up on a window that is not snapped maximizes it; swiping down on a maximized window puts it back.

@@ -27,7 +27,7 @@ If a build stops making progress without an error, look for build processes left
 .\Test-Mvp.ps1 -BinaryDirectory .\build-mvp\Release
 ```
 
-This runs the model and self-tests of each binary on the build PC: snapping, snap layout, Options and settings, the Explorer tab model, settings migration and the setup self-test. It also checks that a setup with one changed byte is refused, and that setup and the add-on agree on the supported `UIRibbon.dll` and `uxtheme.dll`.
+This runs the model and self-tests of each binary on the build PC: snapping, snap layout, Options and settings, the Explorer tab model, settings migration and the setup self-test. It also checks that a setup with one changed byte is refused.
 
 These tests do not attach to Explorer. Anything that loads the add-on into Explorer, restarts Explorer or drives the pointer and keyboard is run in Windows Sandbox, never on the working desktop. `sandbox/` holds the guest scripts.
 
@@ -49,9 +49,10 @@ Title-bar integration is pinned to exact images, checked by hash at run time:
 | File | SHA-256 |
 |---|---|
 | `UIRibbon.dll` | `941DCFCD96B3D9799945A5AB1B4D4B7D6859682A0AF9DF38223568D7F3C46A2F` |
-| `uxtheme.dll` | `85E26787282D70D203026E393242A8616CFD832D4E68DB466151301B6063AF4E` |
+| `uxtheme.dll` | `85E26787282D70D203026E393242A8616CFD832D4E68DB466151301B6063AF4E` (10.0.19041.7725) |
+| `uxtheme.dll` | `8D20F1EFF65E39CDA271DC4446E7E0F8F431E22E759D6D2556270883DB49D3CF` (10.0.19041.7940, December 2026) |
 
-Do not change the pins, offsets or version checks in `native/HeaderIntegration.cpp` without testing against the new files. After a Windows update, check these two files first.
+Do not change the pins, offsets or version checks in `native/HeaderIntegration.cpp` without testing against the new files. After a Windows update, check these two files first. The pins live in `native/ImagePins.h`, shared by the add-on and setup. A new `uxtheme.dll` may join `pins::Theme` only when its `NcPaintCaption` still calls `BeginBufferedPaint` from offset `0x209eb` with the same `rbx+0x294` metrics block, and `BeginBufferedPaint`/`EndBufferedPaint` keep their entry code; compare it with the previous image using its public symbols.
 
 ## How the pieces fit
 
