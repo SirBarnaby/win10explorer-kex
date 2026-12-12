@@ -20,6 +20,12 @@
     stage results and the hashes of every binary and script the guest used.
  7. Asks the guest to close itself (Close-Guest.ps1) and waits until it is gone.
 
+ The owner's desk is never touched: the Windows Sandbox window is kept entirely
+ off the visible desktop (not minimized: a minimized window takes the guest's
+ input desktop away), so the owner's pointer can never enter it and the guest's
+ simulated input stays inside the guest. If the window cannot be kept off the
+ desktop, or takes the foreground, the run stops and the guest is closed.
+
  Exit code: 0 all stages passed, 1 a stage failed, 2 the lab itself failed.
 
 .EXAMPLE
@@ -43,6 +49,31 @@ if(-not $full){$unknown=@($Stages|Where-Object {$_-notin $known});if($unknown.Co
 $EvidenceDirectory=[IO.Path]::GetFullPath((Join-Path (Get-Location) $EvidenceDirectory))
 if(Test-Path $EvidenceDirectory){throw "Evidence directory already exists: $EvidenceDirectory"}
 
+Add-Type -Namespace Lab -Name Desk -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int cx,int cy,uint flags);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h,out RECT r);
+[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
+[DllImport("user32.dll")] public static extern int GetSystemMetrics(int index);
+public struct RECT{public int Left,Top,Right,Bottom;}
+'@
+# The Sandbox window's place: right of every monitor, same size, never activated.
+function Hide-GuestWindow{
+ $client=@(Get-Process -Name WindowsSandboxClient -ErrorAction SilentlyContinue|Where-Object {$_.MainWindowHandle-ne [IntPtr]::Zero})
+ if(-not $client.Count){return $false}
+ $right=[Lab.Desk]::GetSystemMetrics(76)+[Lab.Desk]::GetSystemMetrics(78)+200 # SM_XVIRTUALSCREEN + SM_CXVIRTUALSCREEN
+ $top=[Lab.Desk]::GetSystemMetrics(77)
+ foreach($c in $client){
+  $r=New-Object Lab.Desk+RECT;[void][Lab.Desk]::GetWindowRect($c.MainWindowHandle,[ref]$r)
+  if($r.Left-lt $right){[void][Lab.Desk]::SetWindowPos($c.MainWindowHandle,[IntPtr]::Zero,$right,$top,$r.Right-$r.Left,$r.Bottom-$r.Top,0x0014)} # SWP_NOZORDER|SWP_NOACTIVATE
+  [void][Lab.Desk]::GetWindowRect($c.MainWindowHandle,[ref]$r);if($r.Left-lt $right){return $false}
+ }
+ $true
+}
+function Test-GuestForeground{
+ $pid0=[uint32]0;[void][Lab.Desk]::GetWindowThreadProcessId([Lab.Desk]::GetForegroundWindow(),[ref]$pid0)
+ [bool](Get-Guest|Where-Object Id -eq $pid0)
+}
 function Say([string]$text){Write-Host ('[{0}] {1}' -f (Get-Date).ToString('HH:mm:ss'),$text)}
 function Get-Guest{@(Get-Process -Name WindowsSandbox,WindowsSandboxClient -ErrorAction SilentlyContinue)}
 # The guest reads request.json as soon as it appears: write it whole, then rename.
@@ -85,9 +116,15 @@ try{
  $launch=Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine="`"$env:WINDIR\System32\WindowsSandbox.exe`" `"$wsb`""}
  if($launch.ReturnValue-ne 0){throw "Windows Sandbox did not start (WMI result $($launch.ReturnValue))."}
  $launched=Get-Date;Say 'Guest starting.'
+ # 3b. Off the owner's desktop before the guest can run anything.
+ $hidden=$false
+ while(-not $hidden-and((Get-Date)-$launched).TotalSeconds-lt 60){$hidden=Hide-GuestWindow;if(-not $hidden){Start-Sleep -Milliseconds 200}}
+ if(-not $hidden){throw 'The Windows Sandbox window could not be kept off the desktop; the run is stopped so it cannot take the owner''s pointer.'}
+ $record.guestWindowOffDesktop=$true;Say 'Sandbox window is off the visible desktop.'
  # 4. Ready, with the exact component image.
  $ready=$null
  while(((Get-Date)-$launched).TotalSeconds-lt $ReadyTimeoutSeconds){
+  if(-not(Hide-GuestWindow)){throw 'The Windows Sandbox window came back onto the desktop; run stopped.'}
   if(Test-Path "$results\ready.json"){try{$ready=Get-Content "$results\ready.json" -Raw|ConvertFrom-Json;break}catch{}}
   Start-Sleep -Seconds 2
  }
@@ -106,6 +143,8 @@ try{
   if(((Get-Date)-$dispatched).TotalMinutes-gt $RunTimeoutMinutes){throw "No complete suite after $RunTimeoutMinutes min."}
   if(Test-Path "$results\request-error.json"){throw "The guest refused the request: $((Get-Content "$results\request-error.json" -Raw|ConvertFrom-Json).error)"}
   if(-not(Get-Guest).Count){throw 'The guest closed during the run.'}
+  if(-not(Hide-GuestWindow)){throw 'The Windows Sandbox window came back onto the desktop; run stopped.'}
+  if(Test-GuestForeground){$record.guestForegroundSeen=$true;throw 'The Windows Sandbox window took the foreground (it would get the owner''s keys); run stopped.'}
   $file=Get-ChildItem $results -Filter $summaryPattern -File|Where-Object LastWriteTime -ge $dispatched.AddSeconds(-2)|Sort-Object LastWriteTime -Descending|Select-Object -First 1
   if($file){try{$summary=Get-Content $file.FullName -Raw|ConvertFrom-Json}catch{$summary=$null}}
   if($summary){
