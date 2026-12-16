@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/social-preview.png" alt="Explorer MVP poster: the title beside a photocopied File Explorer window snapped to a corner" width="100%" />
+</p>
+
 <div align="center">
 
 # Explorer MVP
