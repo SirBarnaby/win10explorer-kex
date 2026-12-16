@@ -1,17 +1,13 @@
 #pragma once
 #include <windows.h>
-#include <cstdint>
 #include <optional>
-#include <string>
-#include <utility>
 #include <vector>
 #include <cstddef>
 #include <cwchar>
 
 namespace snap {
-inline constexpr std::uint32_t DefaultShare=5000;
-RECT Tile(const RECT& work,bool right,int row,std::uint32_t leftShare=DefaultShare);
-std::optional<std::uint32_t> SharedSplit(const RECT& left,const RECT& right,const RECT& work);
+// A half of the work area (row 0), or its top (-1) or bottom (1) quarter.
+RECT Tile(const RECT& work,bool right,int row);
 // The layout around a window, read from the other windows on its work area.
 // A tile is a window that sits in the layout, whether Windows arranged it or
 // it was opened or moved there: an app that starts on the left half counts
@@ -33,16 +29,18 @@ Fit Locate(const RECT& frame,const RECT& work,const std::vector<RECT>& tiles,int
 // The column boundary for a full-height snap to the left or right: the slot
 // of the tile already on that side when a neighbour meets it, otherwise the
 // end of the tiles that run edge to edge from the other side (filling the
-// free space next to them), otherwise that lone slot. Empty when no tile
+// free space next to them), otherwise that lone slot. Without `lone`, a lone
+// slot does not count: it was hidden behind the maximized window that is
+// being snapped, so its width would come out of nowhere. Empty when no tile
 // decides it.
-std::optional<LONG> Column(const RECT& work,bool right,const std::vector<RECT>& tiles,int tolerance);
+std::optional<LONG> Column(const RECT& work,bool right,const std::vector<RECT>& tiles,int tolerance,bool lone=true);
 // The frame for a snap. side -1/1 snaps to that side (its column from
-// Column, else the saved share), or keeps `column` when it is given (a window
+// Column, else half), or keeps `column` when it is given (a window
 // already in that side's column); side 0 keeps `column`'s left and right (a
 // middle column). row -1/1 takes the top/bottom slot of that column by the
 // same rule, falling back to the middle.
 RECT Place(const RECT& work,int side,int row,const std::vector<RECT>& tiles,int tolerance,
-           std::uint32_t leftShare=DefaultShare,const RECT* column=nullptr);
+           const RECT* column=nullptr,bool lone=true);
 // Divider drags. While the user drags an edge of a tile, the tiles that share
 // one of its inner edges follow it when the button is released. A column line (the
 // vertical bar) moves every frame on it, in both columns; a row line (the
@@ -88,6 +86,8 @@ unsigned EdgesAt(const RECT& frame,POINT point,LONG reach);
 // two of them agree on is the border; the top has none unless the window is
 // maximized. `limit` is the widest real border at the window's DPI.
 RECT BorderMargin(const RECT& read,LONG limit,bool maximized=false);
+// `frame` with each edge that is a few pixels off the work area's edge put on it.
+RECT Flush(const RECT& frame,const RECT& work,int tolerance);
 // The frame the dragged window had at the press, when it was read late and
 // its edge had already left the line it shares with a tile: the edge goes
 // back to a tile's line that the pointer was on (`path`, its last positions),
@@ -122,13 +122,4 @@ inline constexpr wchar_t DimClass[]=L"Win10NativePatch.NativeSnap.Dim.v1";
 inline bool SnapAssistClass(const wchar_t* name){
     return name&&(!wcscmp(name,L"MultitaskingViewFrame")||!wcscmp(name,L"ForegroundStaging"));
 }
-std::wstring DisplayIdentity(HMONITOR monitor);
-class Preferences {
-public:
-    explicit Preferences(std::wstring key=L"Software\\Win10NativePatch\\SnapLayout\\v1"):key_(std::move(key)){}
-    std::uint32_t Load(const std::wstring& display) const;
-    bool Save(const std::wstring& display,std::uint32_t leftShare) const;
-private:
-    std::wstring key_;
-};
 }

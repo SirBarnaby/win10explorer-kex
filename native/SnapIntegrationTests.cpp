@@ -674,18 +674,17 @@ int wmain(int argc,wchar_t** argv){
     initialForeground=GetForegroundWindow();
     std::vector<std::pair<std::string,bool>> checks;
     auto check=[&](const char* n,bool p){checks.emplace_back(n,p);trace.Live(std::string(p?"pass ":"CHECK FAIL ")+n);};
-    DWORD startingShare=snap::Preferences{}.Load(snap::DisplayIdentity(MonitorFromWindow(windows[0],MONITOR_DEFAULTTONEAREST)));
     ULONGLONG started=GetTickCount64();
     bool productStart=Product(windows[0],L"left")&&Product(windows[1],L"right");
     ULONGLONG productStartMs=GetTickCount64()-started;
     check("product_enters_native_snap_from_floating",productStart&&arranged(windows[0])&&arranged(windows[1]));
-    check("product_initial_sides_are_complementary",PairAt(snap::Tile(work,false,0,startingShare).right));
+    check("product_initial_sides_are_complementary",PairAt(snap::Tile(work,false,0).right));
     // Each 150 ms motion budget is judged on the median of three runs, all of
     // them recorded in motionRuns: one slow guest frame no longer fails it, a
     // slow product still does. "No restored middle" must hold on every run.
     auto restoreFloating=[&]{for(int i=0;i<2;++i){ShowWindow(windows[i],SW_RESTORE);SetWindowPos(windows[i],nullptr,work.left+80+i*200,work.top+80+i*70,650,400,SWP_NOACTIVATE|SWP_NOZORDER);}Pump(300);};
     auto median=[](std::vector<ULONGLONG> values){std::sort(values.begin(),values.end());return values[values.size()/2];};
-    const RECT tileLeft=snap::Tile(work,false,0,startingShare),tileRight=snap::Tile(work,true,0,startingShare);
+    const RECT tileLeft=snap::Tile(work,false,0),tileRight=snap::Tile(work,true,0);
     std::vector<ULONGLONG> floatingMs,rightMs,leftMs,maximizedMs;unsigned rightMiddle=0,leftMiddle=0,maximizedMiddle=0;
     for(int run=0;run<3;++run){restoreFloating();floatingMs.push_back(MeasureGesture("floating_to_left",VK_LEFT,tileLeft).ms);}
     check("floating_snap_completes_within_150_ms",median(floatingMs)<150);
@@ -713,16 +712,11 @@ int wmain(int argc,wchar_t** argv){
     bool firstDrag=native&&DragDivider(Frame(windows[0]).right-1,forty);
     RECT nativeLeft=Frame(windows[0]),nativeRight=Frame(windows[1]);
     check("windows_shared_divider_resizes_both",firstDrag&&SharedResize(half,forty));
-    std::wstring display=snap::DisplayIdentity(MonitorFromWindow(windows[0],MONITOR_DEFAULTTONEAREST));
-    snap::Preferences preferences;
-    DWORD firstShare=preferences.Load(display);
-    check("native_user_resize_is_remembered",!display.empty()&&Near(snap::Tile(work,false,0,firstShare).right,nativeLeft.right));
     bool positioned=Place(windows[0],RECT{work.left,work.top,half,work.bottom})&&Place(windows[1],RECT{half,work.top,work.right,work.bottom});Pump(500);
     for(int i=0;i<2;++i){RECT o{},client{};GetWindowRect(windows[i],&o);GetClientRect(windows[i],&client);
         trace.push_back("placed"+std::to_string(i)+" outer="+Rect(o)+" frame="+Rect(Frame(windows[i]))+" client="+Rect(client));}
     check("setwindowpos_preserves_arranged_state",positioned&&arranged(windows[0])&&arranged(windows[1]));
     check("adjusted_pair_has_complementary_frames",PairAt(half));
-    check("programmatic_adjustment_does_not_replace_preference",preferences.Load(display)==firstShare);
     bool secondDrag=DragDivider(half-1,sixty);
     check("adjusted_pair_keeps_windows_shared_divider",secondDrag&&SharedResize(half,sixty));
     bool product=Product(windows[0],L"left")&&Product(windows[1],L"right");
@@ -731,14 +725,13 @@ int wmain(int argc,wchar_t** argv){
     std::swap(windows[0],windows[1]);
     check("opposite_side_switches_preserve_native_pair",swapped&&arranged(windows[0])&&arranged(windows[1])&&PairAt(Frame(windows[0]).right));
     long productBoundary=Frame(windows[0]).right;
-    // Products reuse the remembered boundary, which may already be 40%; always request real movement.
+    // The boundary may already be 40%; always request real movement.
     const long productTarget=Near(productBoundary,forty)?sixty:forty;
     check("product_pair_keeps_shared_divider",DragDivider(productBoundary-1,productTarget)&&SharedResize(productBoundary,productTarget));
-    DWORD remembered=preferences.Load(display);LONG rememberedBoundary=snap::Tile(work,false,0,remembered).right;
+    const LONG rememberedBoundary=Frame(windows[0]).right;
     check("new_command_reuses_remembered_boundary",Product(windows[0],L"down")&&Near(Frame(windows[0]).right,rememberedBoundary)&&Near(Frame(windows[0]).bottom,work.bottom));
     check("corner_round_trip_retains_native_arrangement",Product(windows[0],L"left")&&arranged(windows[0])&&Near(Frame(windows[0]).right,rememberedBoundary));
     check("complementary_side_reuses_same_boundary",Product(windows[1],L"right")&&Near(Frame(windows[1]).left,rememberedBoundary));
-    check("corner_changes_do_not_replace_preference",preferences.Load(display)==remembered);
     check("receiver_up_selects_top_corner",Gesture(windows[0],VK_UP)&&Near(Frame(windows[0]).bottom,work.top+(work.bottom-work.top)/2));
     check("receiver_second_up_maximizes",Gesture(windows[0],VK_UP)&&IsZoomed(windows[0]));
     check("receiver_repeated_up_stays_maximized",Gesture(windows[0],VK_UP)&&IsZoomed(windows[0]));
@@ -758,7 +751,6 @@ int wmain(int argc,wchar_t** argv){
     const bool cornered=WaitUntil([&]{const RECT f=Frame(windows[0]);return Near(f.right,completedBoundary)&&Near(f.bottom,work.bottom)&&Near(f.top,work.top+(work.bottom-work.top)/2);},3000);
     trace.push_back("immediate corner="+Rect(Frame(windows[0]))+" boundary="+std::to_string(completedBoundary)+" at release="+std::to_string(releasedBoundary.load())+" after="+std::to_string(GetTickCount64()-cornerStart));
     check("immediate_corner_uses_completed_user_resize",immediate&&cornered);
-    check("immediate_user_resize_is_persisted",Near(snap::Tile(work,false,0,preferences.Load(display)).right,completedBoundary));
     if(!externalFrames){
         // Layouts that Windows did not arrange: apps that opened in place,
         // three columns, rows, and Snap Assist after a side snap.
@@ -770,23 +762,19 @@ int wmain(int argc,wchar_t** argv){
         check("right_fills_beside_window_that_opened_on_the_left",opened&&Product(windows[1],L"right")&&arranged(windows[1])&&
             Same(Frame(windows[1]),RECT{Frame(windows[0]).right,work.top,work.right,work.bottom}));
         // A window on the right third, then a new window snapped left: it
-        // takes the two thirds up to that window, whatever split is
-        // remembered, whether the new window floats or is maximized, and
-        // whether Windows arranged the right one or not (owner, 12 Dec 2026:
+        // takes the two thirds up to that window, whether the new window
+        // floats or is maximized, and whether Windows arranged the right one
+        // or not (owner, 12 Dec 2026:
         // it went to the left third and left the middle third empty).
         {
             const RECT twoThirdsLeft{work.left,work.top,twoThirds,work.bottom};
             ShowWindow(extra,SW_MINIMIZE);Pump(200);
-            const DWORD kept=preferences.Load(display);
             Unsnapped(windows[1],RECT{twoThirds,work.top,work.right,work.bottom});
             Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
             const bool gestured=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
             RECT moving=Frame(windows[0]);WaitSettled(windows[0],moving,FALSE,1500);Pump(400);DismissSnapAssist();
             trace.push_back("left beside right third frame="+Rect(Frame(windows[0])));
             check("left_fills_up_to_window_on_right_third",gestured&&Same(Frame(windows[0]),twoThirdsLeft));
-            preferences.Save(display,3333);
-            Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
-            check("left_beside_right_third_ignores_remembered_third",Product(windows[0],L"left")&&Same(Frame(windows[0]),twoThirdsLeft));
             Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
             ShowWindow(windows[0],SW_MAXIMIZE);Pump(300);
             check("maximized_left_beside_right_third",Product(windows[0],L"left")&&!IsZoomed(windows[0])&&Same(Frame(windows[0]),twoThirdsLeft));
@@ -809,7 +797,6 @@ int wmain(int argc,wchar_t** argv){
             Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
             check("left_fills_past_a_window_on_the_left_third",Product(windows[0],L"left")&&Same(Frame(windows[0]),twoThirdsLeft));
             check("up_keeps_the_filled_column",Product(windows[0],L"up")&&!IsZoomed(windows[0])&&Same(Frame(windows[0]),RECT{work.left,work.top,twoThirds,middleY}));
-            preferences.Save(display,kept);
             Unsnapped(extra,RECT{work.left+400,work.top+200,work.left+1000,work.top+600});
         }
         // Owner, 16 Dec 2026. A window's first side snap (Windows animates it
@@ -818,30 +805,26 @@ int wmain(int argc,wchar_t** argv){
         // hidden behind a fullscreen or maximized app must not decide the
         // column: with nothing else on screen, a left snap takes the half.
         {
-            const DWORD kept=preferences.Load(display);
             ShowWindow(extra,SW_MINIMIZE);Pump(200);
-            preferences.Save(display,4800);
             Unsnapped(windows[1],RECT{work.left+500,work.top+120,work.left+1100,work.top+520});
             Unsnapped(windows[0],RECT{work.left+200,work.top+100,work.left+800,work.top+500});
-            const RECT right48=snap::Tile(work,true,0,4800);
+            const RECT leftHalf=snap::Tile(work,false,0),rightHalf=snap::Tile(work,true,0);
             const bool first=Focus(windows[1])&&SendGestureKeys(VK_RIGHT);
             RECT moving=Frame(windows[1]);WaitSettled(windows[1],moving,FALSE,1500);DismissSnapAssist();
             const RECT landed=Frame(windows[1]);Pump(1500);const RECT later=Frame(windows[1]);
             trace.push_back("first right snap landed="+Rect(landed)+" later="+Rect(later)+" arranged="+std::to_string(arranged(windows[1])));
-            check("first_right_snap_holds_where_it_landed",first&&Same(landed,right48)&&EqualRect(&landed,&later));
+            check("first_right_snap_holds_where_it_landed",first&&Same(landed,rightHalf)&&EqualRect(&landed,&later));
             const bool second=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
             moving=Frame(windows[0]);WaitSettled(windows[0],moving,FALSE,1500);DismissSnapAssist();Pump(1500);
             const RECT l=Frame(windows[0]),r=Frame(windows[1]);
             trace.push_back("pair after left snap left="+Rect(l)+" right="+Rect(r));
             check("left_snap_meets_first_right_snap_exactly",second&&l.right==r.left&&l.left==work.left&&r.right==work.right&&
                 l.top==r.top&&l.bottom==r.bottom&&Near(l.top,work.top)&&Near(l.bottom,work.bottom));
-            preferences.Save(display,5000);
-            const RECT leftHalf=snap::Tile(work,false,0,5000);
             // A borderless fullscreen app in front of a window on the right third.
             Unsnapped(windows[1],RECT{twoThirds,work.top,work.right,work.bottom});
-            HMONITOR monitor=MonitorFromWindow(windows[1],MONITOR_DEFAULTTONEAREST);MONITORINFO info{sizeof(info)};GetMonitorInfoW(monitor,&info);
-            HWND cover=CreateWindowExW(0,c.lpszClassName,L"Native Snap Test - Fullscreen",WS_POPUP|WS_VISIBLE,info.rcMonitor.left,info.rcMonitor.top,
-                info.rcMonitor.right-info.rcMonitor.left,info.rcMonitor.bottom-info.rcMonitor.top,nullptr,nullptr,c.hInstance,nullptr);
+            HMONITOR monitor=MonitorFromWindow(windows[1],MONITOR_DEFAULTTONEAREST);MONITORINFO screen{sizeof(screen)};GetMonitorInfoW(monitor,&screen);
+            HWND cover=CreateWindowExW(0,c.lpszClassName,L"Native Snap Test - Fullscreen",WS_POPUP|WS_VISIBLE,screen.rcMonitor.left,screen.rcMonitor.top,
+                screen.rcMonitor.right-screen.rcMonitor.left,screen.rcMonitor.bottom-screen.rcMonitor.top,nullptr,nullptr,c.hInstance,nullptr);
             Pump(300);
             Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
             const bool behindFullscreen=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
@@ -855,8 +838,50 @@ int wmain(int argc,wchar_t** argv){
             if(IsWindow(extra)){SetWindowPos(extra,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);Pump(200);}
             Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
             check("window_hidden_behind_maximized_app_does_not_decide",Product(windows[0],L"left")&&Same(Frame(windows[0]),leftHalf));
+            ShowWindow(extra,SW_MINIMIZE);Pump(200);
+            // The maximized window itself is snapped: the third it hid does not
+            // set its width on that side, and is met from the other side.
+            Unsnapped(windows[1],RECT{twoThirds,work.top,work.right,work.bottom});
+            Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});ShowWindow(windows[0],SW_MAXIMIZE);Pump(300);
+            check("maximized_right_over_hidden_third_takes_half",Product(windows[0],L"right")&&Same(Frame(windows[0]),rightHalf));
+            // A see-through overlay over the whole screen hides nothing.
+            HWND overlay=CreateWindowExW(WS_EX_LAYERED|WS_EX_NOACTIVATE|WS_EX_TOPMOST,c.lpszClassName,L"Native Snap Test - Overlay",WS_POPUP|WS_VISIBLE|WS_DISABLED,screen.rcMonitor.left,screen.rcMonitor.top,
+                screen.rcMonitor.right-screen.rcMonitor.left,screen.rcMonitor.bottom-screen.rcMonitor.top,nullptr,nullptr,c.hInstance,nullptr);
+            SetLayeredWindowAttributes(overlay,0,1,LWA_ALPHA);Pump(200);
+            Unsnapped(windows[1],RECT{twoThirds,work.top,work.right,work.bottom});
+            Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
+            check("overlay_does_not_hide_the_layout",Product(windows[0],L"left")&&Same(Frame(windows[0]),RECT{work.left,work.top,twoThirds,work.bottom}));
+            DestroyWindow(overlay);Pump(200);
+            // An app that has its invisible border turned off while it is
+            // snapped, and on again later (the owner's desk, 16 Dec 2026: the
+            // window ended 7 px off, and so did the next one snapped to it).
+            // Once right after the snap, once seconds later.
+            for(const unsigned delay:{150u,2500u}){
+                Unsnapped(windows[1],RECT{work.left+500,work.top+120,work.left+1100,work.top+520});
+                Unsnapped(windows[0],RECT{work.left+200,work.top+100,work.left+800,work.top+500});
+                SetWindowRgn(windows[1],CreateRectRgn(0,0,8192,8192),TRUE);Pump(100);
+                RECT whole{};GetWindowRect(windows[1],&whole);const RECT bare=Frame(windows[1]);
+                const bool off=EqualRect(&whole,&bare)!=FALSE;
+                const bool right=Focus(windows[1])&&SendGestureKeys(VK_RIGHT);
+                moving=bare;WaitSettled(windows[1],moving,FALSE,1500);DismissSnapAssist();Pump(delay);
+                const RECT without=Frame(windows[1]);SetWindowRgn(windows[1],nullptr,TRUE);Pump(50);
+                const RECT back=Frame(windows[1]);Pump(1000);const RECT mended=Frame(windows[1]);
+                const bool left=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
+                moving=Frame(windows[0]);WaitSettled(windows[0],moving,FALSE,1500);DismissSnapAssist();Pump(300);
+                const RECT a=Frame(windows[0]),b=Frame(windows[1]);
+                trace.push_back("border off="+std::to_string(off)+" snapped="+Rect(without)+" border back="+Rect(back)+" mended="+Rect(mended)+" pair="+Rect(a)+Rect(b));
+                check(delay<1000?"snap_survives_border_coming_back_at_once":"snap_survives_border_coming_back_later",
+                    off&&right&&left&&EqualRect(&mended,&rightHalf)&&a.right==b.left&&a.left==work.left&&b.right==work.right);
+            }
+            // A window stacked behind another follows the divider with it.
             ShowWindow(extra,SW_RESTORE);Pump(200);
-            preferences.Save(display,kept);
+            NativeSide(extra,VK_LEFT);Place(extra,leftHalf);Pump(200);
+            const bool set=Product(windows[0],L"left")&&Product(windows[1],L"right");
+            const long line=work.left+width*45/100;
+            const bool dragged=set&&DragDivider(Frame(windows[0]).right-1,line);Pump(900);
+            const RECT front=Frame(windows[0]),behind=Frame(extra),beside=Frame(windows[1]);
+            trace.push_back("stack front="+Rect(front)+" behind="+Rect(behind)+" beside="+Rect(beside));
+            check("window_stacked_behind_follows_the_divider",dragged&&Near(front.right,line)&&behind.right==front.right&&beside.left==front.right);
             Unsnapped(extra,RECT{work.left+400,work.top+200,work.left+1000,work.top+600});
         }
         // The gesture path: Snap Assist would offer the "free" left side.
@@ -961,7 +986,7 @@ int wmain(int argc,wchar_t** argv){
     RECT afterLeft=Frame(windows[0]),afterRight=Frame(windows[1]);
     bool success=std::all_of(checks.begin(),checks.end(),[](auto& p){return p.second;});
     BOOL arrangingEnabled=FALSE;SystemParametersInfoW(SPI_GETWINARRANGING,0,&arrangingEnabled,0);
-    std::ofstream out(argv[1]);out<<"{\"success\":"<<(success?"true":"false")<<",\"initialProductPairMs\":"<<productStartMs<<",\"displayIdentityKnown\":"<<(!display.empty()?"true":"false")<<",\"firstShare\":"<<firstShare<<",\"rememberedShare\":"<<remembered<<",\"winArranging\":"<<arrangingEnabled<<",\"initialForeground\":"<<reinterpret_cast<ULONG_PTR>(initialForeground)<<",\"trace\":[";
+    std::ofstream out(argv[1]);out<<"{\"success\":"<<(success?"true":"false")<<",\"initialProductPairMs\":"<<productStartMs<<",\"winArranging\":"<<arrangingEnabled<<",\"initialForeground\":"<<reinterpret_cast<ULONG_PTR>(initialForeground)<<",\"trace\":[";
     for(size_t i=0;i<trace.size();++i)out<<(i?",":"")<<'"'<<trace[i]<<'"';
     out<<"],\"motionRuns\":[";for(size_t i=0;i<motionRuns.size();++i){if(i)out<<',';const auto& r=motionRuns[i];out<<"{\"name\":\""<<r.name<<"\",\"ms\":"<<r.ms<<",\"restoredMiddleSamples\":"<<r.middle<<'}';}
     out<<"],\"externalExplorerFrames\":"<<(externalFrames?"true":"false")

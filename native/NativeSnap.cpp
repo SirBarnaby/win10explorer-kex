@@ -58,7 +58,6 @@ bool testNoFrame=false;
 std::wstring lastError;
 using IsWindowArrangedFn = BOOL(WINAPI*)(HWND);
 IsWindowArrangedFn isWindowArranged{};
-snap::Preferences splitPreferences;
 template<class T> T Procedure(const char* name) {
     FARPROC address=GetProcAddress(GetModuleHandle(L"user32.dll"),name);
     T result{};static_assert(sizeof(result)==sizeof(address));
@@ -276,9 +275,6 @@ bool OnRequestedSide(const Bounds& b,int side){
     return side<0?abs(b.frame.left-b.work.left)<=3&&b.frame.right<b.work.right-3:
                   abs(b.frame.right-b.work.right)<=3&&b.frame.left>b.work.left+3;
 }
-// ignored: set when Windows left the window exactly as it was. Windows does
-// that for some windows that sit flush on a side without its arranged state;
-// repeating the command does not change its mind.
 // Waits until a window's frame has held still for 50 ms, at most 600 ms.
 void Steady(HWND h){
     RECT last{};GetWindowRect(h,&last);ULONGLONG still=GetTickCount64();
@@ -290,6 +286,9 @@ void Steady(HWND h){
         else if(GetTickCount64()-still>=50)return;
     }
 }
+// ignored: set when Windows left the window exactly as it was. Windows does
+// that for some windows that sit flush on a side without its arranged state;
+// repeating the command does not change its mind.
 bool NativeSide(const Target& target,int side,bool* ignored=nullptr){
     if(ignored)*ignored=false;
     if(!isWindowArranged)return false;
@@ -345,43 +344,60 @@ bool NativeSide(const Target& target,int side,bool* ignored=nullptr){
 // A window that sits in the layout of a work area (see snap::Tiles).
 struct Tile {HWND window{};Bounds bounds;bool arranged{};};
 int ToleranceFor(HWND h){return snap::Tolerance(GetDpiForWindow(h));}
-// The other windows that sit in the layout of this display's work area,
-// topmost first. A maximized window hides everything under it, so the scan
-// stops there: what the user cannot see does not shape a snap.
+// Where each window last came to rest after a drag or a snap: a drag that is
+// reported late began there. placed: this receiver put it there, with
+// `margin` as its invisible border and `outer` as its window rectangle (empty
+// until it was seen there). An app can turn its border off and on while it
+// runs (a window region, its own frame), and Windows then reports none for
+// that time (the owner's desk, 16 Dec 2026): the same window rectangle shows
+// a frame 7 px off.
+struct Rested {RECT frame{},outer{},margin{},next{};bool placed{};int fixes{};};
+std::map<HWND,Rested> rested;
+void Learn(Rested& r,const Bounds& b){if(Near(b.frame,r.frame,2)){r.outer=b.outer;r.margin=Margin(b);}}
+void Rest(HWND h,const RECT& frame,bool placed=false){
+    for(auto i=rested.begin();i!=rested.end();)if(!IsWindow(i->first))i=rested.erase(i);else ++i;
+    Rested& r=rested[h]=Rested{frame};r.placed=placed;
+    if(Bounds b;placed&&ReadBounds(h,b))Learn(r,b);
+}
 // Whether a window hides what lies under it, for the layout: a visible,
-// uncloaked top-level window that takes clicks. Not the desktop, the taskbar,
-// click-through overlays (game and recording overlays, this receiver's own
-// bars), nor this receiver's windows.
+// uncloaked top-level window. Not the desktop, the taskbar, this receiver's
+// own windows, nor overlays (game, recording): those let clicks or the focus
+// through, or draw with transparency.
 bool Covers(HWND h){
     if(!IsWindowVisible(h)||IsIconic(h)||Cloaked(h))return false;
-    if(GetWindowLongPtr(h,GWL_EXSTYLE)&WS_EX_TRANSPARENT)return false;
+    if(Arrangeable(h))return true;
+    const LONG_PTR ex=GetWindowLongPtr(h,GWL_EXSTYLE);
+    if(ex&(WS_EX_TRANSPARENT|WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW))return false;
+    BYTE alpha{};DWORD flags{};
+    if((ex&WS_EX_LAYERED)&&(!GetLayeredWindowAttributes(h,nullptr,&alpha,&flags)||!(flags&LWA_ALPHA)||alpha<255))return false;
     DWORD pid{};GetWindowThreadProcessId(h,&pid);
     if(pid==GetCurrentProcessId())return false;
     wchar_t name[64]{};GetClassName(h,name,64);
     for(const auto c:{L"Progman",L"WorkerW",L"Shell_TrayWnd",L"Shell_SecondaryTrayWnd"})if(!_wcsicmp(c,name))return false;
     return true;
 }
-// The layout is what the user can see: windows in z-order, front first. A
-// window hidden entirely behind the ones in front of it (a borderless
-// fullscreen app, a maximized window, a stack of floating windows) does not
-// decide where a snap goes, and nothing behind a window that covers the
-// whole work area does.
-std::vector<Tile> LayoutTiles(HWND self,const Bounds& on,int tolerance){
-    struct Scan{HWND self;const Bounds* on;int tolerance;HRGN covered,probe;std::vector<Tile> found;}
-        scan{self,&on,tolerance,CreateRectRgn(0,0,0,0),CreateRectRgn(0,0,0,0),{}};
+// The other windows that sit in the layout of this display's work area,
+// topmost first. Nothing behind a window that covers the work area counts (a
+// maximized window, a borderless fullscreen app). seen: for a snap, only what
+// the user can see counts, so a window hidden entirely behind the ones in
+// front of it does not decide where the snap goes. A divider drag takes those
+// along too, or a window stacked behind another would keep its old width.
+std::vector<Tile> LayoutTiles(HWND self,const Bounds& on,int tolerance,bool seen){
+    struct Scan{HWND self;const Bounds* on;int tolerance;bool seen;HRGN covered,probe;std::vector<Tile> found;}
+        scan{self,&on,tolerance,seen,CreateRectRgn(0,0,0,0),CreateRectRgn(0,0,0,0),{}};
     if(scan.covered&&scan.probe)EnumWindows([](HWND h,LPARAM value)->BOOL{
         auto& s=*reinterpret_cast<Scan*>(value);
         if(h==s.self||!Covers(h))return TRUE;
         Bounds b;
         if(!ReadBounds(h,b)||MonitorFromWindow(h,MONITOR_DEFAULTTONULL)!=s.on->display)return TRUE;
+        if(const auto r=rested.find(h);r!=rested.end()&&r->second.placed&&EqualRect(&r->second.outer,&b.outer))b.frame=Inner(b.outer,r->second.margin);
         // Seen: some of the frame, a tolerance in from its edges, lies outside
         // everything in front of it.
         RECT inside=b.frame;InflateRect(&inside,-s.tolerance,-s.tolerance);
-        bool seen=false;
-        if(!IsRectEmpty(&inside)){SetRectRgn(s.probe,inside.left,inside.top,inside.right,inside.bottom);seen=CombineRgn(s.probe,s.probe,s.covered,RGN_DIFF)!=NULLREGION;}
-        if(seen&&Arrangeable(h)&&EqualRect(&b.work,&s.on->work)&&!IsZoomed(h))s.found.push_back({h,b,isWindowArranged&&isWindowArranged(h)});
-        HRGN frame=CreateRectRgnIndirect(&b.frame);
-        if(frame){CombineRgn(s.covered,s.covered,frame,RGN_OR);DeleteObject(frame);}
+        bool shows=!s.seen;
+        if(!shows&&!IsRectEmpty(&inside)){SetRectRgn(s.probe,inside.left,inside.top,inside.right,inside.bottom);shows=CombineRgn(s.probe,s.probe,s.covered,RGN_DIFF)!=NULLREGION;}
+        if(shows&&Arrangeable(h)&&EqualRect(&b.work,&s.on->work)&&!IsZoomed(h))s.found.push_back({h,b,isWindowArranged&&isWindowArranged(h)});
+        if(HRGN frame=CreateRectRgnIndirect(&b.frame)){CombineRgn(s.covered,s.seen?s.covered:frame,frame,RGN_OR);DeleteObject(frame);}
         SetRectRgn(s.probe,s.on->work.left,s.on->work.top,s.on->work.right,s.on->work.bottom);
         return CombineRgn(s.probe,s.probe,s.covered,RGN_DIFF)!=NULLREGION; // Nothing more can be seen.
     },reinterpret_cast<LPARAM>(&scan));
@@ -493,6 +509,7 @@ ULONGLONG diaryStart{};
 std::string Hex(HWND h){char text[24]{};snprintf(text,sizeof(text),"%llx",static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(h)));return text;}
 std::string Since(){return "+"+std::to_string(GetTickCount64()-diaryStart);}
 RECT FrameNow(HWND h){RECT r{};DwmGetWindowAttribute(h,DWMWA_EXTENDED_FRAME_BOUNDS,&r,sizeof(r));return r;}
+std::string ClassOf(HWND h){char name[64]{};GetClassNameA(h,name,sizeof(name));return name;}
 void Note(const std::string& line){if(diary.size()<64*1024)diary+=line+"\n";}
 void FlushDiary(){
     if(diary.empty())return;
@@ -511,7 +528,7 @@ void FlushDiary(){
 void NoteFailedSnap(HWND h,int action,ULONGLONG started){
     std::string why;for(const wchar_t c:lastError)why+=c<128?static_cast<char>(c):'?';
     Bounds b;ReadBounds(h,b);
-    Note("snap failed "+Hex(h)+" action="+std::to_string(action)+" after="+std::to_string(GetTickCount64()-started)+" frame="+RectJson(b.frame)+
+    Note("snap failed "+Hex(h)+" "+ClassOf(h)+" action="+std::to_string(action)+" after="+std::to_string(GetTickCount64()-started)+" frame="+RectJson(b.frame)+
         " arranged="+std::to_string(isWindowArranged&&isWindowArranged(h))+" "+why);
     FlushDiary();
 }
@@ -524,7 +541,7 @@ void LateTick(){
     lateWindows.clear();Note(line);FlushDiary();
 }
 // sentAt, sends: when the neighbour was last sent to `placed`, and how often.
-struct Follower {HWND window{};snap::Link link;RECT frame{},margin{},placed{};SIZE minimum{};bool native{};ULONGLONG sentAt{};int sends{};};
+struct Follower {HWND window{};snap::Link link;RECT frame{},placed{};SIZE minimum{};bool native{};ULONGLONG sentAt{};int sends{};};
 // last: the dragged frame, read as the edge drag it is; seen: as it really is.
 // held: the frame last sent to put the dragged window where the neighbours
 // let it go. border: Windows shows a sizing cursor, so `edges` are grabbed.
@@ -538,13 +555,6 @@ std::optional<Drag> drag;
 // the next one began: that place is where the next drag finds them.
 struct Pending {HWND window{};RECT frame{};ULONGLONG until{};};
 std::vector<Pending> pending;
-// Where each window last came to rest after a drag or a snap: a drag that is
-// reported late began there.
-std::map<HWND,RECT> rested;
-void Rest(HWND h,const RECT& frame){
-    for(auto i=rested.begin();i!=rested.end();)if(!IsWindow(i->first))i=rested.erase(i);else ++i;
-    rested[h]=frame;
-}
 bool At(HWND h,const RECT& frame){Bounds b;return ReadBounds(h,b)&&Near(b.frame,frame,2);}
 HWINEVENTHOOK resizeEvents{};
 ULONGLONG dimStart{};
@@ -563,8 +573,8 @@ void EndDrag(){
         const ULONGLONG until=GetTickCount64()+1500;
         for(const auto& f:drag->followers)if(f.sends&&!At(f.window,f.placed))pending.push_back({f.window,f.placed,until});
         if(drag->holds&&!At(drag->window,drag->held))pending.push_back({drag->window,drag->held,until});
-        Rest(drag->window,drag->holds?drag->held:drag->last);
-        for(const auto& f:drag->followers)Rest(f.window,f.placed);
+        Rest(drag->window,drag->holds?drag->held:drag->last,true);
+        for(const auto& f:drag->followers)Rest(f.window,f.placed,true);
     }
     drag.reset();
 }
@@ -627,8 +637,10 @@ void PlaceFollower(Follower& f,const RECT& dragged){
     const ULONGLONG now=GetTickCount64();
     const bool same=EqualRect(&target,&f.placed)&&f.sends;
     if(same&&(now-f.sentAt<kResend||f.sends>=kSends))return;
-    if(At(f.window,target)){f.placed=target;return;}
-    const RECT out=Outer(target,f.margin);
+    Bounds b;
+    if(!ReadBounds(f.window,b))return;
+    if(Near(b.frame,target,2)){f.placed=target;return;}
+    const RECT out=Outer(target,Margin(b)); // The border as it is now: the one at the press can be gone.
     SetWindowPos(f.window,nullptr,out.left,out.top,Width(out),Height(out),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
     f.sends=same?f.sends+1:1;f.sentAt=now;
     f.placed=target;Note("place "+Since()+" "+Hex(f.window)+" "+RectJson(target)+(f.sends>1?" again":""));
@@ -775,7 +787,7 @@ void BeginDrag(HWND window,DWORD when){
     const std::vector<POINT> path=PointerPath(when,pointer,pressed);
     if(arranging||!Arrangeable(window)||IsZoomed(window)||!ReadBounds(window,b))return;
     const int tolerance=ToleranceFor(window);
-    std::vector<Tile> tiles=LayoutTiles(window,b,tolerance);
+    std::vector<Tile> tiles=LayoutTiles(window,b,tolerance,false);
     const ULONGLONG now=GetTickCount64();
     pending.erase(std::remove_if(pending.begin(),pending.end(),[now](const Pending& p){return now>p.until;}),pending.end());
     for(const auto& p:pending)for(auto& t:tiles)if(t.window==p.window){const RECT margin=Margin(t.bounds);t.bounds.frame=p.frame;t.bounds.outer=Outer(p.frame,margin);}
@@ -787,7 +799,7 @@ void BeginDrag(HWND window,DWORD when){
     if(regrabbed){b=regrab.start;d.press=regrab.press;}
     else{
         const auto rest=rested.find(window);
-        b.frame=snap::Rejoin(b.frame,Frames(tiles),path,reach,tolerance,rest==rested.end()?nullptr:&rest->second);
+        b.frame=snap::Rejoin(b.frame,Frames(tiles),path,reach,tolerance,rest==rested.end()?nullptr:&rest->second.frame);
     }
     b.outer=Outer(b.frame,d.margin);
     if(!arranged&&!snap::Locate(b.frame,b.work,Frames(tiles),tolerance).cell)return;
@@ -811,7 +823,8 @@ void BeginDrag(HWND window,DWORD when){
         // press (one message; Windows keeps native partners apart itself).
         SIZE minimum{1,1};
         if(!native){const SIZE outer=Minimum(t.window,150);minimum={std::max(1L,outer.cx-margin.left-margin.right),std::max(1L,outer.cy-margin.top-margin.bottom)};}
-        d.followers.push_back({t.window,link,t.bounds.frame,margin,t.bounds.frame,minimum,native});
+        const RECT frame=snap::Flush(t.bounds.frame,b.work,tolerance);
+        d.followers.push_back({t.window,link,frame,frame,minimum,native});
     }
     if(d.followers.empty())return;
     // Bars need every step of the drag; Windows draws its own for native
@@ -848,19 +861,6 @@ void ShowDims(const Drag& d){
     dimStart=GetTickCount64();
     if(mainWindow)SetTimer(mainWindow,kDimTimer,15,nullptr);
 }
-// Remembers a side-by-side split for later snaps on this display.
-void SaveSplit(const Drag& d){
-    Bounds now;
-    if(!ReadBounds(d.window,now))return;
-    for(const auto& follower:d.followers){
-        const bool left=now.frame.left<follower.placed.left;
-        const auto share=snap::SharedSplit(left?now.frame:follower.placed,left?follower.placed:now.frame,now.work);
-        if(!share)continue;
-        const std::wstring display=snap::DisplayIdentity(now.display);
-        if(!display.empty()&&!splitPreferences.Save(display,*share))patch::Log(L"NativeSnap",L"The display split could not be saved.");
-        return;
-    }
-}
 // The furthest a hand gets between a press and the start of the sizing loop
 // that Regrab asks for; more than that is another movement.
 constexpr LONG kRegrabSlip=96;
@@ -894,7 +894,7 @@ void SettleTick(ULONGLONG still=200){
     // Windows sizes its own partners along; one that it left behind is placed
     // once the dragged window rests.
     if(there)Catch(*drag,now-drag->stillSince>=std::min(still,100ull));
-    if((now-drag->stillSince>=still&&(!there||Landed(*drag)))||now-drag->releasedAt>=5000){SaveSplit(*drag);EndDrag();}
+    if((now-drag->stillSince>=still&&(!there||Landed(*drag)))||now-drag->releasedAt>=5000)EndDrag();
 }
 // A snapped window is held where it landed for a moment: Windows can still
 // set the frame of its own snap after the receiver placed it, and an app can
@@ -911,7 +911,26 @@ void HoldAt(HWND h,const Bounds& b){
     holds.push_back({h,b.frame,b.work,GetTickCount64()+1200,0});
     SetTimer(mainWindow,kHoldTimer,25,nullptr);
 }
+// Puts a window this receiver placed back where it was when only its border
+// changed (see Rested): the same window rectangle, another margin, read twice.
+// Nobody moved it then. Four times at most for each place.
+void WatchBorders(){
+    if(drag||arranging||ButtonDown())return;
+    for(auto& [h,r]:rested){
+        Bounds b;
+        if(!r.placed||r.fixes>=4||Left(h)||!ReadBounds(h,b))continue;
+        if(IsRectEmpty(&r.outer)){Learn(r,b);continue;}
+        const RECT margin=Margin(b);
+        if(!EqualRect(&b.outer,&r.outer)||EqualRect(&margin,&r.margin)){r.next=r.margin;continue;}
+        if(!EqualRect(&margin,&r.next)){r.next=margin;continue;}
+        const RECT frame=Inner(r.outer,r.margin),out=Outer(frame,margin);
+        SetWindowPos(h,nullptr,out.left,out.top,Width(out),Height(out),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+        r.outer=out;r.margin=margin;++r.fixes;
+        Note("border "+Hex(h)+" "+ClassOf(h)+" was="+RectJson(b.frame)+" to="+RectJson(frame)+" margin="+RectJson(margin));FlushDiary();
+    }
+}
 void HoldTick(){
+    WatchBorders();
     const ULONGLONG now=GetTickCount64();
     const bool pressed=ButtonDown();
     for(auto i=holds.begin();i!=holds.end();){
@@ -944,7 +963,6 @@ void LandDrag(){
     if(drag&&!drag->released&&!InMoveSize(drag->window))FinishDrag(drag->window,GetTickCount());
     until=GetTickCount64()+kPatience;
     while(drag&&drag->released&&wait())SettleTick(60);
-    if(drag&&drag->released)SaveSplit(*drag);
     EndDrag();
     while(!stopping&&GetTickCount64()<until&&std::any_of(pending.begin(),pending.end(),[](const Pending& p){return !Left(p.window)&&!At(p.window,p.frame);})){Pump();Idle();}
     pending.clear();
@@ -966,6 +984,8 @@ struct Hover {POINT at{};ULONGLONG since{};RECT strip{};bool read{};};
 Hover hovering;
 void HoverTick(){
     WatchPointer();
+    static unsigned tick=0;
+    if(++tick%5==0)WatchBorders(); // Four times a second.
     if(drag||arranging){Place(hover,RECT{});return;}
     CURSORINFO cursor{sizeof(cursor)};
     static const HCURSOR acrossCursor=LoadCursor(nullptr,IDC_SIZEWE),downCursor=LoadCursor(nullptr,IDC_SIZENS);
@@ -985,7 +1005,7 @@ void HoverTick(){
         const int tolerance=ToleranceFor(window);const LONG thickness=DividerThickness(window);
         const unsigned edges=snap::EdgesAt(b.frame,cursor.ptScreenPos,thickness)&(cursor.hCursor==acrossCursor?snap::LeftEdge|snap::RightEdge:snap::TopEdge|snap::BottomEdge);
         if(!edges)return;
-        const std::vector<Tile> tiles=LayoutTiles(window,b,tolerance);
+        const std::vector<Tile> tiles=LayoutTiles(window,b,tolerance,false);
         const bool arranged=isWindowArranged&&isWindowArranged(window);
         if(!arranged&&!snap::Locate(b.frame,b.work,Frames(tiles),tolerance).cell)return;
         snap::Bars strip;
@@ -1072,13 +1092,13 @@ bool MoveFrame(HWND h, RECT wanted, Bounds& actual,bool keepArranged=false) {
 // Snap diary: what a side snap saw and chose, beside the drag diary, so a
 // snap that lands in the wrong place on a real desk can be read back. Every
 // window on the work area is listed, with whether the layout counted it.
-void NoteSnap(HWND h,Action action,const RECT& work,const std::vector<RECT>& tiles,bool decided,std::uint32_t share,const RECT& destination){
+void NoteSnap(HWND h,Action action,const RECT& work,const std::vector<RECT>& tiles,bool decided,const RECT& destination){
     if(drag)return; // Never mixed into a drag's record.
     if(!diary.empty())LateTick();
     diaryStart=GetTickCount64();
     const char* names[]={"left","right","up","down"};
     std::string line="snap "+std::string(names[static_cast<int>(action)])+" "+Hex(h)+" work="+RectJson(work)+
-        " column="+(decided?"tiles":"share "+std::to_string(share))+" to="+RectJson(destination);
+        " column="+(decided?"tiles":"half")+" to="+RectJson(destination);
     struct Scan{HWND self;HMONITOR monitor;std::string* line;const std::vector<RECT>* tiles;int count;}scan{h,MonitorFromWindow(h,MONITOR_DEFAULTTONEAREST),&line,&tiles,0};
     EnumWindows([](HWND w,LPARAM value)->BOOL{
         auto& s=*reinterpret_cast<Scan*>(value);
@@ -1086,9 +1106,8 @@ void NoteSnap(HWND h,Action action,const RECT& work,const std::vector<RECT>& til
         if(++s.count>16)return FALSE;
         const RECT f=FrameNow(w);
         if(f.right-f.left<=0||f.bottom-f.top<=0)return TRUE;
-        char type[64]{};GetClassNameA(w,type,sizeof(type));
         const bool counted=std::any_of(s.tiles->begin(),s.tiles->end(),[&](const RECT& t){return EqualRect(&t,&f)!=FALSE;});
-        *s.line+="\n  window "+Hex(w)+" "+type+" "+RectJson(f)+(IsZoomed(w)?" maximized":"")+(Arrangeable(w)?"":" not-arrangeable")+
+        *s.line+="\n  window "+Hex(w)+" "+ClassOf(w)+" "+RectJson(f)+(IsZoomed(w)?" maximized":"")+(Arrangeable(w)?"":" not-arrangeable")+
             (isWindowArranged&&isWindowArranged(w)?" arranged":"")+(counted?" tile":"");
         return TRUE;
     },reinterpret_cast<LPARAM>(&scan));
@@ -1116,7 +1135,9 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
     // (lab run 10 Dec 2026: two of three maximized-to-left snaps stayed on
     // Windows' half).
     const bool skipLayout=test||(IsZoomed(h)&&vertical);
-    const std::vector<RECT> tiles=skipLayout?std::vector<RECT>{}:Frames(LayoutTiles(h,b,tolerance));
+    const std::vector<RECT> tiles=skipLayout?std::vector<RECT>{}:Frames(LayoutTiles(h,b,tolerance,true));
+    // A maximized window hid the layout until now (see snap::Column).
+    const bool covering=IsZoomed(h)!=FALSE;
     snap::Fit fit=snap::Locate(b.frame,b.work,tiles,tolerance);
     // Up and Down keep the column a window sits in; a window that only
     // remembers its side gets that side's column from the layout.
@@ -1174,18 +1195,15 @@ bool Apply(HWND h, Action action, bool test=false,const Target* captured=nullptr
         }
         if(!test&&!ReadBounds(h,b))return false;
         RECT destination=beforeMaximize;
-        bool decided=true;std::uint32_t share=snap::DefaultShare;
+        bool decided=true;
         if(!restoreCorner){
-            // A tile's column wins over the remembered split, so the registry
-            // is read only when nothing on screen decides the column.
-            decided=ownColumn||middle||snap::Column(b.work,targetSide>0,tiles,tolerance).has_value();
-            if(!test&&!decided)share=splitPreferences.Load(snap::DisplayIdentity(b.display));
-            destination=snap::Place(b.work,targetSide,targetRow,tiles,tolerance,share,ownColumn||middle?&column:nullptr);
+            decided=ownColumn||middle||snap::Column(b.work,targetSide>0,tiles,tolerance,!covering).has_value();
+            destination=snap::Place(b.work,targetSide,targetRow,tiles,tolerance,ownColumn||middle?&column:nullptr,!covering);
         }
         const bool landed=MoveFrame(h,destination,b,native)&&(!native||isWindowArranged(h));
         // Noted once the window is there: before, the note would hold it on
         // Windows' half.
-        if(!test&&!restoreCorner)NoteSnap(h,action,b.work,tiles,decided,share,destination);
+        if(!test&&!restoreCorner)NoteSnap(h,action,b.work,tiles,decided,destination);
         if(!landed)return false;
         // Beside a window Windows did not arrange, Windows still sees free
         // space there and offers Snap Assist for it; that offer is closed.
@@ -1296,7 +1314,7 @@ LRESULT CALLBACK WindowProc(HWND h, UINT message, WPARAM w, LPARAM l) {
                 if(!Apply(next.target.window,next.action,false,&next.target,&besideTile)){NoteFailedSnap(next.target.window,static_cast<int>(next.action),started);MessageBeep(MB_ICONWARNING);}
                 else{
                     lastSnapped=next.target.window;lastSnappedAt=GetTickCount64();
-                    if(Bounds b;ReadBounds(lastSnapped,b)){Rest(lastSnapped,b.frame);HoldAt(lastSnapped,b);}
+                    if(Bounds b;ReadBounds(lastSnapped,b)){Rest(lastSnapped,b.frame,true);HoldAt(lastSnapped,b);}
                     if(besideTile){assistDeadline=lastSnappedAt+2000;nextEscape=assistClosedAt=0;SetTimer(h,kAssistTimer,25,nullptr);}
                 }
             }

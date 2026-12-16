@@ -2,7 +2,6 @@
 #include <fstream>
 #include <iostream>
 #include <string>
-#include <cstdint>
 #include <vector>
 
 int wmain(int argc,wchar_t** argv){
@@ -11,28 +10,15 @@ int wmain(int argc,wchar_t** argv){
     auto check=[&](const char* name,bool pass){checks.emplace_back(name,pass);};
     auto same=[](const RECT& a,const RECT& b){return EqualRect(&a,&b)!=FALSE;};
     RECT work{-1921,-50,0,1031};
-    RECT left=snap::Tile(work,false,0,4000),right=snap::Tile(work,true,0,4000);
-    check("forty_percent_uses_current_work_area",same(left,RECT{-1921,-50,-1153,1031}));
+    RECT left=snap::Tile(work,false,0),right=snap::Tile(work,true,0);
+    check("half_uses_current_work_area",same(left,RECT{-1921,-50,-961,1031})&&same(snap::Tile(RECT{20,40,1220,940},false,0),RECT{20,40,620,940}));
     check("complementary_odd_width_has_no_gap",left.right==right.left&&right.right==work.right&&right.top==work.top&&right.bottom==work.bottom);
-    check("bottom_corner_keeps_horizontal_preference",same(snap::Tile(work,false,1,4000),RECT{-1921,490,-1153,1031}));
-    check("top_right_keeps_complementary_width",same(snap::Tile(work,true,-1,4000),RECT{-1153,-50,0,490}));
-    check("default_half_uses_one_boundary",same(snap::Tile(work,false,0),RECT{-1921,-50,-961,1031}));
-    check("sixty_percent_complements_forty",same(snap::Tile(RECT{0,0,1000,800},true,0,6000),RECT{600,0,1000,800}));
-    check("changed_work_area_recomputes_split",same(snap::Tile(RECT{20,40,1220,940},false,0,4000),RECT{20,40,500,940}));
-    check("invalid_share_uses_default",same(snap::Tile(work,false,0,0),snap::Tile(work,false,0))&&same(snap::Tile(work,true,0,10000),snap::Tile(work,true,0)));
-    auto observed=snap::SharedSplit(RECT{0,0,400,800},RECT{400,0,1000,800},RECT{0,0,1000,800});
-    check("completed_pair_measures_forty_percent",observed&&*observed==4000);
-    check("unrelated_geometry_does_not_measure",!snap::SharedSplit(RECT{20,0,400,800},RECT{400,0,1000,800},RECT{0,0,1000,800}));
-    check("overlapping_pair_does_not_measure",!snap::SharedSplit(RECT{0,0,500,800},RECT{400,0,1000,800},RECT{0,0,1000,800}));
-    check("corner_pair_does_not_measure",!snap::SharedSplit(RECT{0,0,400,400},RECT{400,0,1000,800},RECT{0,0,1000,800}));
-    check("zero_width_work_does_not_measure",!snap::SharedSplit(RECT{},RECT{},RECT{}));
-    auto odd=snap::SharedSplit(left,right,work);
-    check("odd_width_measurement_round_trips_pixels",odd&&same(snap::Tile(work,false,0,*odd),left));
+    check("corners_are_quarters",same(snap::Tile(work,false,1),RECT{-1921,490,-961,1031})&&same(snap::Tile(work,true,-1),RECT{-961,-50,0,490}));
     // The layout: tiles read from the other windows on the work area.
     RECT screen{0,0,1000,800};
     const int tol=snap::Tolerance(96);
     check("tolerance_scales_with_dpi",tol==10&&snap::Tolerance(144)==15&&snap::Tolerance(0)==10);
-    auto place=[&](int side,int row,const std::vector<RECT>& tiles,std::uint32_t share=snap::DefaultShare){return snap::Place(screen,side,row,tiles,tol,share);};
+    auto place=[&](int side,int row,const std::vector<RECT>& tiles,bool lone=true){return snap::Place(screen,side,row,tiles,tol,nullptr,lone);};
     // A window that opened on the left 40%, never snapped by Windows.
     const std::vector<RECT> opened{RECT{0,0,400,800}};
     check("right_fills_beside_unsnapped_left_window",same(place(1,0,opened),RECT{400,0,1000,800}));
@@ -40,8 +26,12 @@ int wmain(int argc,wchar_t** argv){
     check("unsnapped_window_a_few_pixels_off_still_counts",same(place(1,0,{RECT{6,4,630,795}}),RECT{630,0,1000,800}));
     check("left_takes_the_slot_of_the_left_window",same(place(-1,0,opened),RECT{0,0,400,800}));
     check("tall_window_on_the_left_counts",snap::Docked(RECT{0,40,480,760},screen,tol)&&same(place(1,0,{RECT{0,40,480,760}}),RECT{480,0,1000,800}));
-    check("tiles_win_over_saved_share",same(place(1,0,opened,3000),RECT{400,0,1000,800}));
-    check("empty_layout_uses_saved_share",same(place(1,0,{},3000),snap::Tile(screen,true,0,3000)));
+    check("empty_layout_takes_half",same(place(1,0,{}),RECT{500,0,1000,800})&&same(place(-1,0,{}),RECT{0,0,500,800}));
+    // A maximized window is snapped: a lone window that was hidden behind it
+    // on that side does not set its width; one on the other side is met.
+    const std::vector<RECT> rightThird{RECT{666,0,1000,800}};
+    check("hidden_lone_third_does_not_set_the_width",same(place(1,0,rightThird,false),RECT{500,0,1000,800})&&same(place(1,0,rightThird),rightThird[0]));
+    check("hidden_window_on_the_other_side_is_met",same(place(-1,0,rightThird,false),RECT{0,0,666,800}));
     check("resized_left_window_sets_column",same(place(1,0,{RECT{0,0,600,800}}),RECT{600,0,1000,800}));
     check("same_column_keeps_resized_width",same(place(-1,1,{RECT{0,0,600,800}}),RECT{0,400,600,800}));
     // Right-hand tiles decide the column the same way.
@@ -70,13 +60,13 @@ int wmain(int argc,wchar_t** argv){
     const RECT desk{66,0,1920,1080};
     const std::vector<RECT> javaAndRightThird{RECT{73,0,659,393},RECT{1302,0,1920,1080}};
     check("left_fills_past_a_floating_corner_window",snap::Tiles(javaAndRightThird,{false,true},desk,tol).size()==2&&
-        same(snap::Place(desk,-1,0,javaAndRightThird,tol,4828),RECT{66,0,1302,1080}));
+        same(snap::Place(desk,-1,0,javaAndRightThird,tol),RECT{66,0,1302,1080}));
     // Up and Down stay in the window's own column beside such a gap.
     const RECT filled{0,0,666,800},cell{0,0,333,400};
-    check("up_keeps_a_filled_column",same(snap::Place(screen,-1,-1,gap,tol,snap::DefaultShare,&filled),RECT{0,0,666,400}));
-    check("down_keeps_the_column_of_the_cell_below",same(snap::Place(screen,-1,1,{RECT{0,400,333,800},RECT{666,0,1000,800}},tol,snap::DefaultShare,&cell),RECT{0,400,333,800}));
+    check("up_keeps_a_filled_column",same(snap::Place(screen,-1,-1,gap,tol,&filled),RECT{0,0,666,400}));
+    check("down_keeps_the_column_of_the_cell_below",same(snap::Place(screen,-1,1,{RECT{0,400,333,800},RECT{666,0,1000,800}},tol,&cell),RECT{0,400,333,800}));
     const RECT middleColumn{333,0,666,800};
-    check("middle_column_splits_in_place",same(snap::Place(screen,0,-1,{three[0],three[2]},tol,snap::DefaultShare,&middleColumn),RECT{333,0,666,400}));
+    check("middle_column_splits_in_place",same(snap::Place(screen,0,-1,{three[0],three[2]},tol,&middleColumn),RECT{333,0,666,400}));
     // Three rows in the right column.
     const std::vector<RECT> rows{RECT{500,0,1000,266},RECT{500,266,1000,533}};
     check("down_fills_under_two_rows",same(place(1,1,rows),RECT{500,533,1000,800}));
@@ -136,8 +126,10 @@ int wmain(int argc,wchar_t** argv){
     check("only_grabbed_edges_get_bars",!IsRectEmpty(&oneLine.line[1])&&IsRectEmpty(&oneLine.line[0]));
     check("edges_at_pointer",snap::EdgesAt(bottomRight,POINT{800,403},8)==snap::TopEdge&&snap::EdgesAt(bottomRight,POINT{597,402},8)==(snap::TopEdge|snap::LeftEdge)&&
         snap::EdgesAt(bottomRight,POINT{800,600},8)==0&&snap::EdgesAt(bottomRight,POINT{800,380},8)==0);
-    check("left_fills_up_to_right_third_whatever_the_remembered_split",same(snap::Place(RECT{0,0,1920,1040},-1,0,{RECT{1280,0,1920,1040}},3,3333,nullptr),RECT{0,0,1280,1040})&&
-        same(snap::Place(RECT{0,0,1920,1040},-1,0,{RECT{1280,0,1920,1040}},3,6667,nullptr),RECT{0,0,1280,1040}));
+    check("left_fills_up_to_right_third",same(snap::Place(RECT{0,0,1920,1040},-1,0,{RECT{1280,0,1920,1040}},3),RECT{0,0,1280,1040}));
+    // A neighbour read a border off its place (16 Dec 2026: [61,0,1113,1087]).
+    check("flush_puts_near_edges_on_the_work_area",same(snap::Flush(RECT{61,0,1113,1087},RECT{68,0,1920,1080},tol),RECT{68,0,1113,1080})&&
+        same(snap::Flush(RECT{400,120,900,700},RECT{68,0,1920,1080},tol),RECT{400,120,900,700}));
     // The invisible border, read at rest and while the window moves.
     check("border_at_rest_is_kept",same(snap::BorderMargin(RECT{7,0,7,7},8),RECT{7,0,7,7})&&same(snap::BorderMargin(RECT{0,0,0,0},8),RECT{0,0,0,0})&&same(snap::BorderMargin(RECT{8,1,8,7},8),RECT{8,1,8,7}));
     check("border_ignores_lagging_bottom",same(snap::BorderMargin(RECT{7,0,7,-5},8),RECT{7,0,7,7})&&same(snap::BorderMargin(RECT{7,0,7,257},8),RECT{7,0,7,7}));
@@ -183,31 +175,6 @@ int wmain(int argc,wchar_t** argv){
     check("minimum_height_stops_dragged_row_edge",same(snap::Limit(topRight,RECT{600,0,1000,780},bottomRight,stack,SIZE{100,150}),RECT{600,0,1000,650})&&same(snap::Limit(topRight,RECT{600,0,1000,300},bottomRight,stack,SIZE{100,150}),RECT{600,0,1000,300}));
     check("minimum_width_stops_dragged_column_edge",same(snap::Limit(RECT{0,0,600,800},RECT{0,0,950,800},RECT{600,0,1000,800},pair,SIZE{200,100}),RECT{0,0,800,800}));
     check("minimum_height_stops_follower",same(snap::Follow(bottomRight,stack,RECT{600,0,1000,780},SIZE{100,150}),RECT{600,650,1000,800}));
-    std::wstring key=L"Software\\Win10NativePatch\\Tests\\Split-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
-    snap::Preferences preferences(key);
-    check("missing_display_defaults_to_half",preferences.Load(L"display-a")==5000);
-    bool saved=preferences.Save(L"display-a",4000);
-    check("intentional_split_can_be_saved",saved);
-    snap::Preferences restarted(key);
-    check("new_store_instance_remembers_split",restarted.Load(L"display-a")==4000);
-    check("other_display_keeps_its_default",restarted.Load(L"display-b")==5000);
-    check("display_preferences_are_independent",preferences.Save(L"display-b",6000)&&restarted.Load(L"display-a")==4000&&restarted.Load(L"display-b")==6000);
-    check("invalid_share_cannot_replace_preference",!preferences.Save(L"display-a",0)&&!preferences.Save(L"display-a",10000)&&preferences.Load(L"display-a")==4000);
-    check("unknown_display_is_not_persisted",!preferences.Save(L"",4000)&&preferences.Load(L"")==5000);
-    HKEY raw{};
-    if(RegOpenKeyExW(HKEY_CURRENT_USER,key.c_str(),0,KEY_SET_VALUE,&raw)==ERROR_SUCCESS){
-        DWORD corrupt=123;
-        RegSetValueExW(raw,L"display-a",0,REG_DWORD,reinterpret_cast<const BYTE*>(&corrupt),sizeof(corrupt));
-        check("corrupt_record_uses_default",preferences.Load(L"display-a")==5000);
-        struct Record{DWORD size,version,share,reserved;} future{16,2,4000,0};
-        RegSetValueExW(raw,L"display-a",0,REG_BINARY,reinterpret_cast<const BYTE*>(&future),sizeof(future));
-        check("future_record_is_not_interpreted",preferences.Load(L"display-a")==5000);
-        check("future_record_is_preserved",!preferences.Save(L"display-a",6000));
-        RegCloseKey(raw);
-    }else{
-        check("corrupt_record_uses_default",false);check("future_record_is_not_interpreted",false);check("future_record_is_preserved",false);
-    }
-    RegDeleteTreeW(HKEY_CURRENT_USER,key.c_str());
     bool success=true;for(const auto& c:checks)success=success&&c.second;
     std::ofstream out(argv[1]);
     out<<"{\"success\":"<<(success?"true":"false")<<",\"checks\":[";

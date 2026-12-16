@@ -115,7 +115,7 @@ The recording uses Ctrl+Alt+Win+Arrow, the shortcut the swipes are bound to.
 - Three columns or three rows work as one layout. Snapping right next to two columns fills the third; Up and Down on a window in the middle column split that column; when every slot is taken, a snap takes the slot on that side.
 - A swipe right after a side snap reaches the snapped window even while Windows' window picker is open, so Left then Up lands in the corner the first time.
 - Drag the bar between windows in the layout and the windows beside it follow when you let go, in both directions: the bar between a left and a right window moves every window on that line, and the bar between a top and a bottom window resizes both windows of that column. While you drag, a black bar marks the new edge, as Windows does between two snapped windows. A window stops at its own minimum size.
-- After you drag the bar between a left and a right window, later snaps on that display reuse the split.
+- With nothing else in view, a snap takes exactly half. Windows you cannot see (behind a fullscreen or maximized app, or stacked behind others) do not change where a snap goes.
 - It needs a Precision Touchpad. Without one, **Optional keyboard shortcuts** in Options makes Ctrl+Alt+Win+Arrow do the same; Win+Arrow keeps its Windows behaviour.
 - **Restore previous gestures** in Options puts back the three-finger gestures you had before.
 - It runs as its own hidden program, `NativeSnap.exe`, only while it is turned on.
