@@ -540,11 +540,17 @@ bool SizingCursor(){CURSORINFO c{sizeof(c)};return GetCursorInfo(&c)&&c.hCursor=
 // showing the sizing cursor) stays a caption press for a click and for a drag
 // to the side, and nothing keeps sizing.
 bool CaptionKept(bool sideways){
-    const RECT top=Frame(windows[0]),before=Frame(windows[1]);const long x=(before.left+before.right)/2;long y=before.top+4;
+    const RECT top=Frame(windows[0]),before=Frame(windows[1]);long x=(before.left+before.right)/2,y=before.top+4;
     if(!Focus(windows[1]))return false;
+    // From the middle on, the first 40 px of free caption: in a narrow folder
+    // window a tab sits in the middle, and a drag of that moves the tab.
+    auto caption=[&](long at){
+        const POINT p{at,before.top+14};DWORD_PTR part{};
+        return SendMessageTimeoutW(WindowFromPoint(p),WM_NCHITTEST,0,MAKELPARAM(p.x,p.y),SMTO_ABORTIFHUNG,150,&part)&&part==HTCAPTION;};
+    while(x<before.right-200&&!(caption(x-20)&&caption(x)&&caption(x+20)))x+=10;
     MovePointer(x,y);Pump(250);
     while(y<before.top+14&&SizingCursor()){MovePointer(x,++y);Pump(80);}
-    trace.push_back("caption starts "+std::to_string(y-before.top)+" under the line");
+    trace.push_back("caption starts "+std::to_string(y-before.top)+" under the line, "+std::to_string(x-before.left)+" across, free="+std::to_string(caption(x)));
     // From a second thread: a caption press holds this one, which owns the
     // plain windows, until the button is up.
     std::atomic<bool> done=false;
