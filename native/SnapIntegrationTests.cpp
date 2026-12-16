@@ -650,7 +650,7 @@ int wmain(int argc,wchar_t** argv){
     WNDCLASSW c{};c.hInstance=GetModuleHandleW(nullptr);c.lpfnWndProc=WindowProc;c.lpszClassName=L"Win10NativePatch.SnapIntegration";c.hbrBackground=reinterpret_cast<HBRUSH>(COLOR_WINDOW+1);c.hCursor=LoadCursorW(nullptr,IDC_ARROW);
     if(!RegisterClassW(&c)||!arranged)return 2;
     MONITORINFO info{sizeof(info)};GetMonitorInfoW(MonitorFromPoint(POINT{0,0},MONITOR_DEFAULTTOPRIMARY),&info);work=info.rcWork;
-    externalFrames=argc>=4;trace.live.open(std::wstring(argv[1])+L".trace");
+    externalFrames=argc>=4;trace.live.open(std::filesystem::path(std::wstring(argv[1])+L".trace"));
     WINDOWPLACEMENT originalPlacement[2]{{sizeof(WINDOWPLACEMENT)},{sizeof(WINDOWPLACEMENT)}};
     HWND originalFrames[2]{};
     if(externalFrames){
@@ -809,6 +809,53 @@ int wmain(int argc,wchar_t** argv){
             Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
             check("left_fills_past_a_window_on_the_left_third",Product(windows[0],L"left")&&Same(Frame(windows[0]),twoThirdsLeft));
             check("up_keeps_the_filled_column",Product(windows[0],L"up")&&!IsZoomed(windows[0])&&Same(Frame(windows[0]),RECT{work.left,work.top,twoThirds,middleY}));
+            preferences.Save(display,kept);
+            Unsnapped(extra,RECT{work.left+400,work.top+200,work.left+1000,work.top+600});
+        }
+        // Owner, 16 Dec 2026. A window's first side snap (Windows animates it
+        // from floating) must hold where the receiver put it, and a second
+        // window snapped to the other side must meet it exactly. A window
+        // hidden behind a fullscreen or maximized app must not decide the
+        // column: with nothing else on screen, a left snap takes the half.
+        {
+            const DWORD kept=preferences.Load(display);
+            ShowWindow(extra,SW_MINIMIZE);Pump(200);
+            preferences.Save(display,4800);
+            Unsnapped(windows[1],RECT{work.left+500,work.top+120,work.left+1100,work.top+520});
+            Unsnapped(windows[0],RECT{work.left+200,work.top+100,work.left+800,work.top+500});
+            const RECT right48=snap::Tile(work,true,0,4800);
+            const bool first=Focus(windows[1])&&SendGestureKeys(VK_RIGHT);
+            RECT moving=Frame(windows[1]);WaitSettled(windows[1],moving,FALSE,1500);DismissSnapAssist();
+            const RECT landed=Frame(windows[1]);Pump(1500);const RECT later=Frame(windows[1]);
+            trace.push_back("first right snap landed="+Rect(landed)+" later="+Rect(later)+" arranged="+std::to_string(arranged(windows[1])));
+            check("first_right_snap_holds_where_it_landed",first&&Same(landed,right48)&&EqualRect(&landed,&later));
+            const bool second=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
+            moving=Frame(windows[0]);WaitSettled(windows[0],moving,FALSE,1500);DismissSnapAssist();Pump(1500);
+            const RECT l=Frame(windows[0]),r=Frame(windows[1]);
+            trace.push_back("pair after left snap left="+Rect(l)+" right="+Rect(r));
+            check("left_snap_meets_first_right_snap_exactly",second&&l.right==r.left&&l.left==work.left&&r.right==work.right&&
+                l.top==r.top&&l.bottom==r.bottom&&Near(l.top,work.top)&&Near(l.bottom,work.bottom));
+            preferences.Save(display,5000);
+            const RECT leftHalf=snap::Tile(work,false,0,5000);
+            // A borderless fullscreen app in front of a window on the right third.
+            Unsnapped(windows[1],RECT{twoThirds,work.top,work.right,work.bottom});
+            HMONITOR monitor=MonitorFromWindow(windows[1],MONITOR_DEFAULTTONEAREST);MONITORINFO info{sizeof(info)};GetMonitorInfoW(monitor,&info);
+            HWND cover=CreateWindowExW(0,c.lpszClassName,L"Native Snap Test - Fullscreen",WS_POPUP|WS_VISIBLE,info.rcMonitor.left,info.rcMonitor.top,
+                info.rcMonitor.right-info.rcMonitor.left,info.rcMonitor.bottom-info.rcMonitor.top,nullptr,nullptr,c.hInstance,nullptr);
+            Pump(300);
+            Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
+            const bool behindFullscreen=Focus(windows[0])&&SendGestureKeys(VK_LEFT);
+            moving=Frame(windows[0]);WaitSettled(windows[0],moving,FALSE,1500);Pump(400);DismissSnapAssist();
+            trace.push_back("left with right third behind fullscreen="+Rect(Frame(windows[0])));
+            check("window_hidden_behind_fullscreen_app_does_not_decide",behindFullscreen&&Same(Frame(windows[0]),leftHalf));
+            DestroyWindow(cover);Pump(200);
+            // The same behind a maximized window.
+            ShowWindow(extra,SW_RESTORE);Pump(200);ShowWindow(extra,SW_MAXIMIZE);Pump(300);
+            Unsnapped(windows[1],RECT{twoThirds,work.top,work.right,work.bottom});
+            if(IsWindow(extra)){SetWindowPos(extra,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);Pump(200);}
+            Unsnapped(windows[0],RECT{work.left+300,work.top+150,work.left+1000,work.top+650});
+            check("window_hidden_behind_maximized_app_does_not_decide",Product(windows[0],L"left")&&Same(Frame(windows[0]),leftHalf));
+            ShowWindow(extra,SW_RESTORE);Pump(200);
             preferences.Save(display,kept);
             Unsnapped(extra,RECT{work.left+400,work.top+200,work.left+1000,work.top+600});
         }

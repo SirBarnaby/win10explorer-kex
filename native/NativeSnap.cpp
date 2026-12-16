@@ -279,6 +279,17 @@ bool OnRequestedSide(const Bounds& b,int side){
 // ignored: set when Windows left the window exactly as it was. Windows does
 // that for some windows that sit flush on a side without its arranged state;
 // repeating the command does not change its mind.
+// Waits until a window's frame has held still for 50 ms, at most 600 ms.
+void Steady(HWND h){
+    RECT last{};GetWindowRect(h,&last);ULONGLONG still=GetTickCount64();
+    const ULONGLONG deadline=still+600;
+    while(GetTickCount64()<deadline){
+        Pump();Idle();RECT now{};
+        if(!GetWindowRect(h,&now))return;
+        if(!EqualRect(&now,&last)){last=now;still=GetTickCount64();}
+        else if(GetTickCount64()-still>=50)return;
+    }
+}
 bool NativeSide(const Target& target,int side,bool* ignored=nullptr){
     if(ignored)*ignored=false;
     if(!isWindowArranged)return false;
@@ -308,7 +319,11 @@ bool NativeSide(const Target& target,int side,bool* ignored=nullptr){
         do{
             Pump();Bounds now;if(!SameTarget(target)||!ReadBounds(target.window,now))return false;
             bool currentArranged=isWindowArranged(target.window)!=FALSE,currentMaximized=IsZoomed(target.window)!=FALSE;
-            if(currentArranged&&OnRequestedSide(now,side))return true;
+            // Windows marks the window arranged at the start of its snap
+            // animation and sets its last frame at the end: a frame placed
+            // before then is overwritten (the first snap of a window, which
+            // animates from floating, did not hold).
+            if(currentArranged&&OnRequestedSide(now,side)){Steady(target.window);return true;}
             bool changed=!Near(now.frame,b.frame,0)||currentArranged!=beforeArranged||currentMaximized!=beforeMaximized;
             anyChange=anyChange||changed;
             stable=changed&&Near(now.frame,last,0)?stable+1:0;last=now.frame;
@@ -333,16 +348,45 @@ int ToleranceFor(HWND h){return snap::Tolerance(GetDpiForWindow(h));}
 // The other windows that sit in the layout of this display's work area,
 // topmost first. A maximized window hides everything under it, so the scan
 // stops there: what the user cannot see does not shape a snap.
+// Whether a window hides what lies under it, for the layout: a visible,
+// uncloaked top-level window that takes clicks. Not the desktop, the taskbar,
+// click-through overlays (game and recording overlays, this receiver's own
+// bars), nor this receiver's windows.
+bool Covers(HWND h){
+    if(!IsWindowVisible(h)||IsIconic(h)||Cloaked(h))return false;
+    if(GetWindowLongPtr(h,GWL_EXSTYLE)&WS_EX_TRANSPARENT)return false;
+    DWORD pid{};GetWindowThreadProcessId(h,&pid);
+    if(pid==GetCurrentProcessId())return false;
+    wchar_t name[64]{};GetClassName(h,name,64);
+    for(const auto c:{L"Progman",L"WorkerW",L"Shell_TrayWnd",L"Shell_SecondaryTrayWnd"})if(!_wcsicmp(c,name))return false;
+    return true;
+}
+// The layout is what the user can see: windows in z-order, front first. A
+// window hidden entirely behind the ones in front of it (a borderless
+// fullscreen app, a maximized window, a stack of floating windows) does not
+// decide where a snap goes, and nothing behind a window that covers the
+// whole work area does.
 std::vector<Tile> LayoutTiles(HWND self,const Bounds& on,int tolerance){
-    struct Scan{HWND self;const Bounds* on;std::vector<Tile> found;}scan{self,&on,{}};
-    EnumWindows([](HWND h,LPARAM value)->BOOL{
-        auto& s=*reinterpret_cast<Scan*>(value);Bounds b;
-        if(h==s.self||!IsWindowVisible(h)||IsIconic(h)||MonitorFromWindow(h,MONITOR_DEFAULTTONULL)!=s.on->display||
-           !Arrangeable(h)||!ReadBounds(h,b)||!EqualRect(&b.work,&s.on->work))return TRUE;
-        if(IsZoomed(h))return FALSE;
-        s.found.push_back({h,b,isWindowArranged&&isWindowArranged(h)});
-        return TRUE;
+    struct Scan{HWND self;const Bounds* on;int tolerance;HRGN covered,probe;std::vector<Tile> found;}
+        scan{self,&on,tolerance,CreateRectRgn(0,0,0,0),CreateRectRgn(0,0,0,0),{}};
+    if(scan.covered&&scan.probe)EnumWindows([](HWND h,LPARAM value)->BOOL{
+        auto& s=*reinterpret_cast<Scan*>(value);
+        if(h==s.self||!Covers(h))return TRUE;
+        Bounds b;
+        if(!ReadBounds(h,b)||MonitorFromWindow(h,MONITOR_DEFAULTTONULL)!=s.on->display)return TRUE;
+        // Seen: some of the frame, a tolerance in from its edges, lies outside
+        // everything in front of it.
+        RECT inside=b.frame;InflateRect(&inside,-s.tolerance,-s.tolerance);
+        bool seen=false;
+        if(!IsRectEmpty(&inside)){SetRectRgn(s.probe,inside.left,inside.top,inside.right,inside.bottom);seen=CombineRgn(s.probe,s.probe,s.covered,RGN_DIFF)!=NULLREGION;}
+        if(seen&&Arrangeable(h)&&EqualRect(&b.work,&s.on->work)&&!IsZoomed(h))s.found.push_back({h,b,isWindowArranged&&isWindowArranged(h)});
+        HRGN frame=CreateRectRgnIndirect(&b.frame);
+        if(frame){CombineRgn(s.covered,s.covered,frame,RGN_OR);DeleteObject(frame);}
+        SetRectRgn(s.probe,s.on->work.left,s.on->work.top,s.on->work.right,s.on->work.bottom);
+        return CombineRgn(s.probe,s.probe,s.covered,RGN_DIFF)!=NULLREGION; // Nothing more can be seen.
     },reinterpret_cast<LPARAM>(&scan));
+    if(scan.covered)DeleteObject(scan.covered);
+    if(scan.probe)DeleteObject(scan.probe);
     std::vector<RECT> frames;std::vector<bool> arranged;
     for(const auto& t:scan.found){frames.push_back(t.bounds.frame);arranged.push_back(t.arranged);}
     std::vector<Tile> tiles;
@@ -852,6 +896,42 @@ void SettleTick(ULONGLONG still=200){
     if(there)Catch(*drag,now-drag->stillSince>=std::min(still,100ull));
     if((now-drag->stillSince>=still&&(!there||Landed(*drag)))||now-drag->releasedAt>=5000){SaveSplit(*drag);EndDrag();}
 }
+// A snapped window is held where it landed for a moment: Windows can still
+// set the frame of its own snap after the receiver placed it, and an app can
+// size itself once more. Only a frame that moved its inner edge, with its
+// sides on the work area and its height unchanged, is put back (twice at
+// most); anything else is the user's or the app's own doing and is left.
+constexpr UINT_PTR kHoldTimer=7;
+struct Hold {HWND window{};RECT frame{},work{};ULONGLONG until{};int fixes{};};
+std::vector<Hold> holds;
+void Drop(HWND h){holds.erase(std::remove_if(holds.begin(),holds.end(),[h](const Hold& x){return x.window==h;}),holds.end());}
+void HoldAt(HWND h,const Bounds& b){
+    Drop(h);
+    if(IsZoomed(h)||!mainWindow)return;
+    holds.push_back({h,b.frame,b.work,GetTickCount64()+1200,0});
+    SetTimer(mainWindow,kHoldTimer,25,nullptr);
+}
+void HoldTick(){
+    const ULONGLONG now=GetTickCount64();
+    const bool pressed=ButtonDown();
+    for(auto i=holds.begin();i!=holds.end();){
+        Bounds b;
+        if(now>i->until||pressed||!IsWindow(i->window)||IsIconic(i->window)||IsZoomed(i->window)||InMoveSize(i->window)||
+           (drag&&drag->window==i->window)||!ReadBounds(i->window,b)||!EqualRect(&b.work,&i->work)){i=holds.erase(i);continue;}
+        const RECT& f=b.frame;const RECT& held=i->frame;
+        const bool moved=!Near(f,held,0);
+        auto close=[](LONG x,LONG y){return std::abs(x-y)<=3;};
+        const bool sameSides=close(f.top,held.top)&&close(f.bottom,held.bottom)&&
+            (close(held.left,b.work.left)?close(f.left,held.left):close(f.right,held.right));
+        if(moved&&sameSides&&i->fixes<2){
+            const RECT out=Outer(held,Margin(b));
+            SetWindowPos(i->window,nullptr,out.left,out.top,Width(out),Height(out),SWP_NOZORDER|SWP_NOACTIVATE|SWP_NOOWNERZORDER|SWP_ASYNCWINDOWPOS);
+            ++i->fixes;Note("relock +"+std::to_string(now-(i->until-1200))+" "+Hex(i->window)+" was="+RectJson(f)+" to="+RectJson(held));FlushDiary();
+        }else if(moved&&!sameSides){i=holds.erase(i);continue;}
+        ++i;
+    }
+    if(holds.empty()&&mainWindow)KillTimer(mainWindow,kHoldTimer);
+}
 // A snap right after a drag keeps the drag's split and lets its windows land
 // first: a neighbour still on its way would give the snap its old column.
 void LandDrag(){
@@ -973,11 +1053,16 @@ bool MoveFrame(HWND h, RECT wanted, Bounds& actual,bool keepArranged=false) {
         if (!SetWindowPos(h,nullptr,out.left,out.top,Width(out),Height(out),
             SWP_NOZORDER|SWP_NOACTIVATE|SWP_ASYNCWINDOWPOS|SWP_NOOWNERZORDER)) return false;
         // A busy window takes the last request as late as it answers.
-        ULONGLONG deadline=GetTickCount64()+(attempt<2?220:kPatience);
+        // Exact, or within 2 px once the frame has held still for 40 ms (an
+        // app that sizes itself in steps, such as a console, cannot land
+        // exactly).
+        ULONGLONG deadline=GetTickCount64()+(attempt<2?220:kPatience),still=GetTickCount64();RECT last=actual.frame;
         do {
             Pump();
             if (!ReadBounds(h,actual)) return false;
-            if (Near(actual.frame,wanted,2)) return true;
+            if (Near(actual.frame,wanted,0)) return true;
+            if (!EqualRect(&actual.frame,&last)) {last=actual.frame;still=GetTickCount64();}
+            else if (Near(actual.frame,wanted,2)&&GetTickCount64()-still>=40) return true;
             Idle();
         } while (GetTickCount64()<deadline);
     }
@@ -1206,12 +1291,12 @@ LRESULT CALLBACK WindowProc(HWND h, UINT message, WPARAM w, LPARAM l) {
             if(!(next.assist?CloseAssistFor(next.target):InputReady(next.target))){
                 lastError=L"The window was no longer in front.";NoteFailedSnap(next.target.window,static_cast<int>(next.action),started);MessageBeep(MB_ICONWARNING);
             }else{
-                FastTimer fast;bool besideTile=false;snapping=next.target.window;
+                FastTimer fast;bool besideTile=false;snapping=next.target.window;Drop(next.target.window);
                 LandDrag();
                 if(!Apply(next.target.window,next.action,false,&next.target,&besideTile)){NoteFailedSnap(next.target.window,static_cast<int>(next.action),started);MessageBeep(MB_ICONWARNING);}
                 else{
                     lastSnapped=next.target.window;lastSnappedAt=GetTickCount64();
-                    if(Bounds b;ReadBounds(lastSnapped,b))Rest(lastSnapped,b.frame);
+                    if(Bounds b;ReadBounds(lastSnapped,b)){Rest(lastSnapped,b.frame);HoldAt(lastSnapped,b);}
                     if(besideTile){assistDeadline=lastSnappedAt+2000;nextEscape=assistClosedAt=0;SetTimer(h,kAssistTimer,25,nullptr);}
                 }
             }
@@ -1235,11 +1320,12 @@ LRESULT CALLBACK WindowProc(HWND h, UINT message, WPARAM w, LPARAM l) {
         else if(w==kDimTimer)DimTick();
         else if(w==kSettleTimer)SettleTick();
         else if(w==kLateTimer)LateTick();
+        else if(w==kHoldTimer)HoldTick();
         else if(w==kRegrabTimer)RegrabTick();
         return 0;
     case WM_CLOSE: return 0; // Not a stop request; see patch::SnapStopMessage.
     case WM_DESTROY: stopping=true;requests.clear();EndDrag();
-        for(UINT_PTR timer:{kAssistTimer,kHoverTimer,kDimTimer,kLateTimer,kRegrabTimer})KillTimer(h,timer);
+        for(UINT_PTR timer:{kAssistTimer,kHoverTimer,kDimTimer,kLateTimer,kRegrabTimer,kHoldTimer})KillTimer(h,timer);
         FlushDiary();
         DestroyOverlays();
         UnregisterKeys(h);PostQuitMessage(0);return 0;
